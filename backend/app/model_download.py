@@ -89,7 +89,7 @@ def download_model(
     req = urllib.request.Request(download_url, headers=headers)
 
     try:
-        with urllib.request.urlopen(req) as resp, open(tmp_path, "wb") as out_file:
+        with urllib.request.urlopen(req, timeout=20) as resp, open(tmp_path, "wb") as out_file:
             total_size = int(resp.headers.get("Content-Length", 0))
             downloaded = 0
             block_size = 64 * 1024
@@ -132,9 +132,16 @@ def download_model(
 
 
 def main():
+    strict = "--strict" in sys.argv or os.environ.get("MODEL_REQUIRED", "").strip() == "1"
     success = download_model()
     if not success and not get_target_model_path().exists():
-        sys.exit(1)
+        if strict:
+            print("[model_download] ERROR: Model download failed and MODEL_REQUIRED=1 / --strict is set. Exiting.")
+            sys.exit(1)
+        print(
+            "[model_download] WARNING: Could not download PyTorch model weights. "
+            "Continuing startup with built-in OpenCV motion-heuristic fallback."
+        )
     sys.exit(0)
 
 
