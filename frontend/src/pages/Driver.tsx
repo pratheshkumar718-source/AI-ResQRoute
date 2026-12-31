@@ -7,7 +7,7 @@ import {
 import { useApp } from '../lib/store'
 import { Card, Badge, Btn, Empty, Alert, useAct, SystemNote } from '../components/ui'
 import MapView from '../components/MapView'
-import { routesFor, useLiveStreetRoutes } from '../components/RouteHelpers'
+import { useLiveStreetRoutes } from '../components/RouteHelpers'
 import { api, Incident, resolveEvidenceUrl, ACCIDENT_EVIDENCE_FALLBACK } from '../lib/api'
 import { sound } from '../lib/audio'
 
@@ -114,8 +114,10 @@ function Active({ inc }: { inc: Incident }) {
   const a = inc.assignments.find(x =>
     ['offered', 'en_route', 'on_scene', 'transporting', 'at_hospital'].includes(x.status)
   )!
-  const eta = tracking[inc.id]?.remaining_eta ?? a.remaining_eta ?? 0
+  const rawEta = tracking[inc.id]?.remaining_eta ?? a.remaining_eta ?? null
+  const liveRoutes = useLiveStreetRoutes(inc, rawEta)
   const route = ['offered', 'en_route'].includes(a.status) ? a.scene_route : a.hospital_route
+  const eta = rawEta ?? liveRoutes[0]?.etaMin ?? route?.eta_min ?? 0
   const hosp = hospitals.find(h => h.id === inc.selected_hospital_id)
   const post = (p: string, ok: string) => act(() => api.post(`/api/assignments/${a.id}/${p}`), ok)
 
@@ -162,7 +164,7 @@ function Active({ inc }: { inc: Incident }) {
           hospitals={hospitals}
           incidents={[inc]}
           focusIncident={inc}
-          routes={routesFor(inc)}
+          routes={liveRoutes}
           height={480}
         />
       </div>

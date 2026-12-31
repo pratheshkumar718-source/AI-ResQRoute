@@ -172,4 +172,25 @@ def test_scene_arrival_and_clinical_assessment_workflow(client, admin, d1):
     r_done = client.post(f"/api/assignments/{aid}/complete", headers=d1)
     assert r_done.status_code == 200
     assert r_done.json()["status"] == "completed"
+
+
+def test_nearest_ambulance_assigned_when_amb02_is_closer(client, admin):
+    # AMB-02 is seeded at (13.0830, 80.2750) in Egmore/Central; AMB-01 is at (13.0780, 80.2590)
+    # Place incident right next to AMB-02 so AMB-02 must win over AMB-01
+    r_inc = client.post("/api/incidents", json={
+        "lat": 13.0832,
+        "lng": 80.2748,
+        "location_name": "Near AMB-02 Station",
+        "priority": "critical"
+    }, headers=admin)
+    assert r_inc.status_code == 200
+    inc_id = r_inc.json()["id"]
+
+    r_verify = client.post(f"/api/incidents/{inc_id}/verify", json={"action": "confirm"}, headers=admin)
+    assert r_verify.status_code == 200
+    asg = r_verify.json()["assignments"][0]
+    assert asg["ambulance_code"] == "AMB-02"
+    assert asg["scene_route"]["eta_min"] > 0
+    assert asg["remaining_eta"] == asg["scene_route"]["eta_min"]
+    assert len(asg["scene_route"]["coords"]) >= 2
 # ResQRoute AI - repository update (2026-12-31)

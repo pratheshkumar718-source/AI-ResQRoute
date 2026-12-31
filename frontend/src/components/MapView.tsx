@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, ReactNode } from 'react'
-import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet'
+import { MapContainer, TileLayer, Marker, Popup, Polyline, Tooltip, useMap } from 'react-leaflet'
 import L from 'leaflet'
 import { Plus, Minus, Crosshair, Maximize } from 'lucide-react'
 import { api, Ambulance, Hospital, Incident } from '../lib/api'
@@ -10,6 +10,10 @@ export interface RouteLine {
   color: string
   label: string
   dashed?: boolean
+  title?: string
+  distanceKm?: number
+  etaMin?: number
+  isRoadNetwork?: boolean
 }
 
 interface Props {
@@ -364,7 +368,7 @@ export default function MapView(p: Props) {
           fitAll={() => doFit(allPts)}
         />
 
-        {/* Polylines for Dijkstra Shortest Routes */}
+        {/* Polylines for Shortest Road / Street / Highway Routes */}
         {(p.routes ?? []).map((r, k) => (
           <Polyline
             key={k}
@@ -378,6 +382,7 @@ export default function MapView(p: Props) {
               dashArray: r.dashed ? '8 8' : undefined
             }}
           >
+            <Tooltip sticky>{r.label}</Tooltip>
             <Popup>{r.label}</Popup>
           </Polyline>
         ))}
@@ -408,6 +413,36 @@ export default function MapView(p: Props) {
           </Marker>
         ))}
       </MapContainer>
+
+      {/* Live Road Route & ETA HUD Overlay */}
+      {(p.routes ?? []).length > 0 && (
+        <div className="absolute top-3 right-3 z-[1000] space-y-1.5 max-w-[290px] pointer-events-auto">
+          {(p.routes ?? []).map((r, idx) => (
+            <div
+              key={idx}
+              className="bg-white/95 backdrop-blur-sm border border-slate-200 rounded-lg px-3 py-2 shadow-md text-[11px] leading-snug"
+            >
+              <div className="flex items-center justify-between gap-2 font-bold text-[#171717]">
+                <span className="truncate">{r.title || 'Active Route'}</span>
+                {r.etaMin != null && (
+                  <span
+                    className="shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] text-white"
+                    style={{ backgroundColor: r.color }}
+                  >
+                    ETA {Number(r.etaMin).toFixed(1)} min
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-slate-600 mt-1">
+                <span>{r.distanceKm != null ? `${r.distanceKm} km` : 'Route'}</span>
+                <span className={r.isRoadNetwork ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                  {r.isRoadNetwork ? 'Roads · Streets · Highways' : 'Resolving street route…'}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

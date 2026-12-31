@@ -62,14 +62,17 @@ export async function fetchLiveStreetRoute(from: [number, number], to: [number, 
         const roadCoords: [number, number][] = data.routes[0].geometry.coordinates.map(
           ([lng, lat]: [number, number]) => [Number(lat.toFixed(6)), Number(lng.toFixed(6))]
         )
-        const distKm = Number((data.routes[0].distance / 1000).toFixed(1))
-        const etaMin = Math.max(1, Math.round(data.routes[0].duration / 60))
+        const distKm = Number((data.routes[0].distance / 1000).toFixed(2))
+        const etaMin = Number(Math.max(0.5, data.routes[0].duration / 60).toFixed(1))
         const route: RouteInfo = {
           coords: roadCoords,
           distance_km: distKm,
           eta_min: etaMin,
           simulated: false,
-          label: `Shortest Street Route (${distKm} km · ETA ${etaMin} min via Road Network)`
+          road_verified: true,
+          provider: 'OSRM (OpenStreetMap Road Network)',
+          algorithm: 'OSRM Real Road Network (Driving)',
+          label: `Shortest Road Route (${distKm} km · ETA ${etaMin} min via Roads & Highways)`
         }
         ROUTE_CACHE.set(key, route)
         return route
@@ -88,53 +91,105 @@ export function computeMockRoute(from: [number, number], to: [number, number]): 
   }
 
   // Trigger real OSRM street route in background to upgrade cache immediately
-  try {
-    fetch(`https://router.project-osrm.org/route/v1/driving/${from[1]},${from[0]};${to[1]},${to[0]}?overview=full&geometries=geojson`)
-      .then(res => res.json())
-      .then(data => {
-        if (data?.routes?.[0]?.geometry?.coordinates?.length) {
-          const roadCoords: [number, number][] = data.routes[0].geometry.coordinates.map(
-            ([lng, lat]: [number, number]) => [Number(lat.toFixed(6)), Number(lng.toFixed(6))]
-          )
-          const distKm = Number((data.routes[0].distance / 1000).toFixed(1))
-          const etaMin = Math.max(1, Math.round(data.routes[0].duration / 60))
-          ROUTE_CACHE.set(key, {
-            coords: roadCoords,
-            distance_km: distKm,
-            eta_min: etaMin,
-            simulated: false,
-            label: `Shortest Street Route (${distKm} km · ETA ${etaMin} min via Road Network)`
-          })
-        }
-      })
-      .catch(() => { })
-  } catch { }
-
-  // Generate multi-segment street path between points
-  const steps = 8
-  const coords: [number, number][] = []
-  for (let s = 0; s <= steps; s++) {
-    const fraction = s / steps
-    const curLat = from[0] + (to[0] - from[0]) * fraction
-    const curLng = from[1] + (to[1] - from[1]) * fraction
-    // add minor road curvature
-    const jitter = Math.sin(fraction * Math.PI) * 0.0015
-    coords.push([Number((curLat + jitter).toFixed(6)), Number(curLng.toFixed(6))])
-  }
+  fetchLiveStreetRoute(from, to).catch(() => { })
 
   const dLat = Math.abs(to[0] - from[0]) * 111
   const dLng = Math.abs(to[1] - from[1]) * 111 * Math.cos((from[0] * Math.PI) / 180)
-  const dist = Math.max(0.4, Number((Math.sqrt(dLat * dLat + dLng * dLng) * 1.25).toFixed(1)))
-  const eta = Math.max(2, Math.round((dist / 38) * 60))
-  const route: RouteInfo = {
-    coords,
+  const dist = Math.max(0.2, Number((Math.sqrt(dLat * dLat + dLng * dLng) * 1.35).toFixed(2)))
+  const eta = Number(Math.max(0.5, (dist / 35) * 60).toFixed(1))
+  return {
+    coords: [from, to],
     distance_km: dist,
     eta_min: eta,
-    simulated: false,
-    label: `Shortest Street Route (${dist} km · ETA ${eta} min on Road Network)`,
+    simulated: true,
+    road_verified: false,
+    provider: 'Simulated Fallback',
+    label: `Resolving Road Route (${dist} km · ETA ${eta} min)`,
   }
-  ROUTE_CACHE.set(key, route)
-  return route
+}
+
+async function selectNearestAmbulanceAndRoute(
+  ambs: Ambulance[],
+  destLat: number,
+  destLng: number
+): Promise<{
+  bestAmb: Ambulance
+  bestRoute: RouteInfo
+  ranking: { code: string; eta_min: number; distance_km: number }[]
+}> {
+  const avail = ambs.filter(a => a.status === 'available')
+  const pool = avail.length > 0 ? avail : ambs
+  const evaluated = await Promise.all(
+    pool.map(async amb => {
+      const route = await fetchLiveStreetRoute([amb.lat, amb.lng], [destLat, destLng])
+      return { amb, route }
+    })
+  )
+  evaluated.sort((x, y) => x.route.eta_min - y.route.eta_min || x.route.distance_km - y.route.distance_km)
+  const best = evaluated[0]
+  return {
+    bestAmb: best.amb,
+    bestRoute: best.route,
+    ranking: evaluated.map(e => ({
+      code: e.amb.code,
+      eta_min: e.route.eta_min,
+      distance_km: e.route.distance_km,
+    })),
+  }
+}
+
+async function rankHospitalsByRoadRoute(
+  hosps: Hospital[],
+  originLat: number,
+  originLng: number,
+  assessment?: { severity?: string; patients?: number; needs?: string[] } | null
+) {
+  const needs = new Set<string>(assessment?.needs || [])
+  if (assessment?.severity === 'critical') needs.add('emergency')
+  const patients = Math.max(1, Number(assessment?.patients || 1))
+
+  const evaluated = await Promise.all(
+    hosps.map(async h => {
+      const caps = new Set(Array.isArray(h.capabilities) ? h.capabilities : [])
+      const excluded: string[] = []
+      if (h.status === 'pending_verification') excluded.push('pending admin verification')
+      if (!h.receiving) excluded.push('not receiving patients')
+      if (h.available_beds < patients) excluded.push(`only ${h.available_beds} bed(s) free for ${patients} patient(s)`)
+      if (needs.has('icu') && h.icu_beds < 1) excluded.push('no ICU bed')
+      const missing = [...needs].filter(n => n !== 'icu' && !caps.has(n)).sort()
+      if (missing.length) excluded.push('lacks ' + missing.join('/'))
+
+      const route = await fetchLiveStreetRoute([originLat, originLng], [h.lat, h.lng])
+      return {
+        hospital: h,
+        eligible: excluded.length === 0,
+        excluded_reasons: excluded,
+        distance_km: route.distance_km,
+        eta_min: route.eta_min,
+        route,
+      }
+    })
+  )
+
+  const elig = evaluated
+    .filter(c => c.eligible)
+    .sort((x, y) => x.eta_min - y.eta_min || x.distance_km - y.distance_km)
+    .map((c, idx) => ({
+      ...c,
+      rank: idx + 1,
+      explanation: `${c.hospital.name}: receiving, ${c.hospital.available_beds} free bed(s) (${c.hospital.icu_beds} ICU), estimated road travel time ${c.eta_min} min (${c.distance_km} km via ${c.route.simulated ? 'fallback route' : 'OSRM roads & highways'})${idx === 0 ? ' — optimal nearest suitable facility.' : '.'}`,
+    }))
+
+  const inelig = evaluated
+    .filter(c => !c.eligible)
+    .sort((x, y) => x.eta_min - y.eta_min || x.distance_km - y.distance_km)
+    .map(c => ({
+      ...c,
+      rank: 0,
+      explanation: `Excluded: ${c.excluded_reasons.join('; ')}`,
+    }))
+
+  return [...elig, ...inelig]
 }
 
 // Storage keys
@@ -437,7 +492,7 @@ export async function handleMockRequest(method: string, url: string, body?: any,
   if (path === '/api/auth/me' && method === 'GET') {
     const cur = localStorage.getItem('resq_current_user')
     if (cur) return JSON.parse(cur)
-    const token = localStorage.getItem(TOKEN_KEY)
+    const token = localStorage.getItem('resq_token')
     if (token && token.startsWith('resq_')) {
       const parts = token.split('_')
       const uid = Number(parts[1])
@@ -622,8 +677,10 @@ export async function handleMockRequest(method: string, url: string, body?: any,
     const camId = body?.camera_id || 1
     const cam = DEFAULT_CAMERAS.find(c => c.id === camId) || DEFAULT_CAMERAS[0]
 
-    const availAmb = ambs.find(a => a.status === 'available') || ambs[0]
-    const chosenHosp = hosps.find(h => h.available_beds > 0) || hosps[0]
+    const availAmb = await selectNearestAmbulanceAndRoute(ambs, cam.lat, cam.lng)
+    const hospCands = await rankHospitalsByRoadRoute(hosps, cam.lat, cam.lng, { severity: 'critical', patients: 1, needs: ['emergency', 'icu'] })
+    const chosenHospRank = hospCands.find(c => c.eligible) || hospCands[0]
+    const chosenHosp = chosenHospRank.hospital
     const conf = body?.confidence || 0.94
     const confPct = `${Math.round(conf * 100)}%`
 
@@ -667,18 +724,15 @@ export async function handleMockRequest(method: string, url: string, body?: any,
         {
           id: Date.now() + 1,
           incident_id: newId,
-          ambulance_id: availAmb.id,
-          ambulance_code: availAmb.code,
-          driver_name: availAmb.driver_name,
-          driver_phone: availAmb.phone,
+          ambulance_id: availAmb.bestAmb.id,
+          ambulance_code: availAmb.bestAmb.code,
+          driver_name: availAmb.bestAmb.driver_name,
+          driver_phone: availAmb.bestAmb.phone,
           status: 'offered',
-          explanation: `Automated dispatch: Nearest ready unit (${availAmb.code}) matched to incident scene`,
-          ranking: [
-            { code: availAmb.code, eta_min: 4, distance_km: 2.1 },
-            { code: 'AMB-02', eta_min: 7, distance_km: 3.8 },
-          ],
-          scene_route: await fetchLiveStreetRoute([availAmb.lat, availAmb.lng], [cam.lat, cam.lng]),
-          hospital_route: await fetchLiveStreetRoute([cam.lat, cam.lng], [chosenHosp.lat, chosenHosp.lng]),
+          explanation: `Automated dispatch: Nearest ready unit ${availAmb.bestAmb.code} ranked #1 (${availAmb.bestRoute.eta_min} min, ${availAmb.bestRoute.distance_km} km via road network)`,
+          ranking: availAmb.ranking,
+          scene_route: availAmb.bestRoute,
+          hospital_route: chosenHospRank.route,
           hospital_id: chosenHosp.id,
           hospital_name: chosenHosp.name,
           hospital_available_beds: chosenHosp.available_beds,
@@ -686,7 +740,7 @@ export async function handleMockRequest(method: string, url: string, body?: any,
           hospital_phone: chosenHosp.phone,
           leg: 'to_scene',
           leg_complete: false,
-          remaining_eta: 4,
+          remaining_eta: availAmb.bestRoute.eta_min,
           offered_at: new Date().toISOString(),
           responded_at: null,
         },
@@ -706,8 +760,10 @@ export async function handleMockRequest(method: string, url: string, body?: any,
     const lat = body?.lat || 13.0690
     const lng = body?.lng || 80.2520
 
-    const availAmb = ambs.find(a => a.status === 'available') || ambs[0]
-    const chosenHosp = hosps.find(h => h.available_beds > 0) || hosps[0]
+    const availAmb = await selectNearestAmbulanceAndRoute(ambs, lat, lng)
+    const hospCands = await rankHospitalsByRoadRoute(hosps, lat, lng, { severity: 'critical', patients: 1, needs: ['emergency'] })
+    const chosenHospRank = hospCands.find(c => c.eligible) || hospCands[0]
+    const chosenHosp = chosenHospRank.hospital
 
     const newId = Date.now()
     const newInc: Incident = {
@@ -749,15 +805,15 @@ export async function handleMockRequest(method: string, url: string, body?: any,
         {
           id: Date.now() + 1,
           incident_id: newId,
-          ambulance_id: availAmb.id,
-          ambulance_code: availAmb.code,
-          driver_name: availAmb.driver_name,
-          driver_phone: availAmb.phone,
+          ambulance_id: availAmb.bestAmb.id,
+          ambulance_code: availAmb.bestAmb.code,
+          driver_name: availAmb.bestAmb.driver_name,
+          driver_phone: availAmb.bestAmb.phone,
           status: 'offered',
-          explanation: `Automated dispatch: Nearest ready ambulance (${availAmb.code}) matched to incident scene`,
-          ranking: [{ code: availAmb.code, eta_min: 5, distance_km: 2.3 }],
-          scene_route: await fetchLiveStreetRoute([availAmb.lat, availAmb.lng], [lat, lng]),
-          hospital_route: await fetchLiveStreetRoute([lat, lng], [chosenHosp.lat, chosenHosp.lng]),
+          explanation: `Automated dispatch: Nearest ready unit ${availAmb.bestAmb.code} ranked #1 (${availAmb.bestRoute.eta_min} min, ${availAmb.bestRoute.distance_km} km via road network)`,
+          ranking: availAmb.ranking,
+          scene_route: availAmb.bestRoute,
+          hospital_route: chosenHospRank.route,
           hospital_id: chosenHosp.id,
           hospital_name: chosenHosp.name,
           hospital_available_beds: chosenHosp.available_beds,
@@ -765,7 +821,7 @@ export async function handleMockRequest(method: string, url: string, body?: any,
           hospital_phone: chosenHosp.phone,
           leg: 'to_scene',
           leg_complete: false,
-          remaining_eta: 5,
+          remaining_eta: availAmb.bestRoute.eta_min,
           offered_at: new Date().toISOString(),
           responded_at: null,
         },
@@ -780,23 +836,19 @@ export async function handleMockRequest(method: string, url: string, body?: any,
   // Hospital recommendations for an incident
   if (path.includes('/hospital-recommendations') && method === 'GET') {
     const hosps = getStored<Hospital[]>(KEY_HOSPITALS, DEFAULT_HOSPITALS)
-    const candidates = hosps.map((h, k) => ({
-      hospital: h,
-      eligible: h.receiving && h.available_beds > 0,
-      rank: k + 1,
-      distance_km: Number(((k + 1) * 2.3).toFixed(1)),
-      eta_min: (k + 1) * 4,
-      explanation: `${h.available_beds} beds free, ${h.icu_beds} ICU beds active`,
-      excluded_reasons: h.available_beds <= 0 ? ['No free beds'] : !h.receiving ? ['Hospital diverted'] : [],
-      route: computeMockRoute([13.0690, 80.2520], [h.lat, h.lng]),
-    }))
+    const incId = Number(path.split('/')[3])
+    const inc = getMockIncidents().find(i => i.id === incId)
+    const originLat = inc?.lat ?? 13.0690
+    const originLng = inc?.lng ?? 80.2520
+    const candidates = await rankHospitalsByRoadRoute(hosps, originLat, originLng, inc?.assessment)
+    const topElig = candidates.find(c => c.eligible) || candidates[0]
     return {
-      needs: ['emergency', 'icu'],
+      needs: inc?.assessment?.needs || ['emergency', 'icu'],
       warning: null,
-      selected_hospital_id: hosps[0]?.id || 1,
-      recommended_hospital_id: hosps[0]?.id || 1,
+      selected_hospital_id: inc?.selected_hospital_id || topElig?.hospital?.id || 1,
+      recommended_hospital_id: topElig?.hospital?.id || 1,
       candidates,
-      disclaimer: 'Hospital recommendations aligned with real-time bed inventory.',
+      disclaimer: 'Hospital recommendations ranked by real road-network ETA and live bed inventory.',
     }
   }
 
@@ -904,9 +956,11 @@ export async function handleMockRequest(method: string, url: string, body?: any,
     }
 
     const ambs = getStored<Ambulance[]>(KEY_AMBULANCES, DEFAULT_AMBULANCES)
-    const availAmb = ambs.find(a => a.status === 'available') || ambs[0]
+    const availAmb = await selectNearestAmbulanceAndRoute(ambs, lat, lng)
     const hosps = getStored<Hospital[]>(KEY_HOSPITALS, DEFAULT_HOSPITALS)
-    const nearestHosp = hosps.find(h => h.receiving && h.available_beds > 0) || hosps[0]
+    const hospCands = await rankHospitalsByRoadRoute(hosps, lat, lng, { severity: 'critical', patients: injured_count || 1, needs: ['emergency'] })
+    const nearestHospRank = hospCands.find(c => c.eligible) || hospCands[0]
+    const nearestHosp = nearestHospRank.hospital
 
     const newInc: any = {
       id: newId,
@@ -944,15 +998,15 @@ export async function handleMockRequest(method: string, url: string, body?: any,
         {
           id: Date.now(),
           incident_id: newId,
-          ambulance_id: availAmb.id,
-          ambulance_code: availAmb.code,
-          driver_name: availAmb.driver_name,
-          driver_phone: availAmb.phone,
+          ambulance_id: availAmb.bestAmb.id,
+          ambulance_code: availAmb.bestAmb.code,
+          driver_name: availAmb.bestAmb.driver_name,
+          driver_phone: availAmb.bestAmb.phone,
           status: 'offered',
-          explanation: `Automated dispatch offer transmitted to nearest unit ${availAmb.code}`,
-          ranking: [{ code: availAmb.code, eta_min: 4, distance_km: 2.1 }],
-          scene_route: await fetchLiveStreetRoute([availAmb.lat, availAmb.lng], [lat, lng]),
-          hospital_route: await fetchLiveStreetRoute([lat, lng], [nearestHosp.lat, nearestHosp.lng]),
+          explanation: `Automated dispatch offer transmitted to nearest unit ${availAmb.bestAmb.code} (${availAmb.bestRoute.eta_min} min, ${availAmb.bestRoute.distance_km} km via road network)`,
+          ranking: availAmb.ranking,
+          scene_route: availAmb.bestRoute,
+          hospital_route: nearestHospRank.route,
           hospital_id: nearestHosp.id,
           hospital_name: nearestHosp.name,
           hospital_available_beds: nearestHosp.available_beds,
@@ -960,7 +1014,7 @@ export async function handleMockRequest(method: string, url: string, body?: any,
           hospital_phone: nearestHosp.phone,
           leg: 'to_scene',
           leg_complete: false,
-          remaining_eta: 4,
+          remaining_eta: availAmb.bestRoute.eta_min,
           offered_at: new Date().toISOString(),
           responded_at: null
         }
@@ -1169,6 +1223,22 @@ export async function handleMockRequest(method: string, url: string, body?: any,
             needs: body?.needs || ['emergency'],
             notes: body?.notes || '',
           }
+          const hosps = getStored<Hospital[]>(KEY_HOSPITALS, DEFAULT_HOSPITALS)
+          const hospCands = await rankHospitalsByRoadRoute(hosps, inc.lat, inc.lng, inc.assessment)
+          const topElig = hospCands.find(c => c.eligible)
+          if (topElig) {
+            inc.recommended_hospital_id = topElig.hospital.id
+            inc.selected_hospital_id = topElig.hospital.id
+            inc.selected_hospital_name = topElig.hospital.name
+            inc.selected_hospital_beds = topElig.hospital.available_beds
+            inc.selected_hospital_icu = topElig.hospital.icu_beds
+            inc.selected_hospital_phone = topElig.hospital.phone
+            asg.hospital_id = topElig.hospital.id
+            asg.hospital_name = topElig.hospital.name
+            asg.hospital_route = topElig.route
+            asg.remaining_eta = topElig.eta_min
+            inc.hospital_warning = null
+          }
           inc.status = 'assessed'
         } else if (action === 'arrive-scene') {
           asg.status = 'on_scene'
@@ -1178,22 +1248,23 @@ export async function handleMockRequest(method: string, url: string, body?: any,
           const ambs = getStored<Ambulance[]>(KEY_AMBULANCES, DEFAULT_AMBULANCES)
           const amb = ambs.find(a => a.id === asg.ambulance_id)
           if (amb) { amb.lat = inc.lat; amb.lng = inc.lng; setStored(KEY_AMBULANCES, ambs) }
-          if (!asg.hospital_route && inc.selected_hospital_id) {
+          if (inc.selected_hospital_id) {
             const hosps = getStored<Hospital[]>(KEY_HOSPITALS, DEFAULT_HOSPITALS)
             const h = hosps.find(x => x.id === inc.selected_hospital_id)
             if (h) {
-              asg.hospital_route = computeMockRoute([inc.lat, inc.lng], [h.lat, h.lng])
+              asg.hospital_route = await fetchLiveStreetRoute([inc.lat, inc.lng], [h.lat, h.lng])
             }
           }
         } else if (action === 'start-hospital-route') {
           if (!inc.assessment) {
             inc.assessment = { severity: 'critical', patients: 1, needs: ['emergency'], notes: 'Scene secured, patient transfer initiated' }
           }
-          if (!asg.hospital_route && inc.selected_hospital_id) {
+          if (inc.selected_hospital_id) {
             const hosps = getStored<Hospital[]>(KEY_HOSPITALS, DEFAULT_HOSPITALS)
             const h = hosps.find(x => x.id === inc.selected_hospital_id)
             if (h) {
-              asg.hospital_route = computeMockRoute([inc.lat, inc.lng], [h.lat, h.lng])
+              asg.hospital_route = await fetchLiveStreetRoute([inc.lat, inc.lng], [h.lat, h.lng])
+              asg.remaining_eta = asg.hospital_route.eta_min
             }
           }
           asg.status = 'transporting'
@@ -1258,7 +1329,22 @@ export async function handleMockRequest(method: string, url: string, body?: any,
       } else if (action === 'dispatch') {
         inc.status = 'dispatching'
       } else if (action === 'select-hospital') {
-        inc.selected_hospital_id = body?.hospital_id || inc.selected_hospital_id
+        const hid = body?.hospital_id || inc.selected_hospital_id
+        inc.selected_hospital_id = hid
+        const hosps = getStored<Hospital[]>(KEY_HOSPITALS, DEFAULT_HOSPITALS)
+        const h = hosps.find(x => x.id === hid)
+        if (h) {
+          inc.selected_hospital_name = h.name
+          inc.selected_hospital_beds = h.available_beds
+          inc.selected_hospital_icu = h.icu_beds
+          inc.selected_hospital_phone = h.phone
+          const activeAsg = inc.assignments.find(a => ['on_scene', 'assessed', 'en_route', 'offered'].includes(a.status))
+          if (activeAsg) {
+            activeAsg.hospital_id = h.id
+            activeAsg.hospital_name = h.name
+            activeAsg.hospital_route = await fetchLiveStreetRoute([inc.lat, inc.lng], [h.lat, h.lng])
+          }
+        }
       }
       setStored(KEY_INCIDENTS, incs)
       return inc

@@ -2,7 +2,7 @@ import { Radio, KeyRound } from 'lucide-react'
 import { useApp } from '../lib/store'
 import { Card, Badge, Empty, SystemNote } from '../components/ui'
 import MapView from '../components/MapView'
-import { routesFor } from '../components/RouteHelpers'
+import { useLiveStreetRoutes } from '../components/RouteHelpers'
 import { activeAssignment, CLOSED, api } from '../lib/api'
 
 export default function LiveMap() {
@@ -20,7 +20,9 @@ export default function LiveMap() {
   const sel = list.find(i => i.id === selectedId) ?? list[0] ?? null
   const a = activeAssignment(sel)
   const route = a && (['offered', 'en_route'].includes(a.status) ? a.scene_route : a.hospital_route)
-  const eta = sel ? tracking[sel.id]?.remaining_eta ?? a?.remaining_eta : null
+  const liveEta = sel ? tracking[sel.id]?.remaining_eta ?? a?.remaining_eta : null
+  const liveRoutes = useLiveStreetRoutes(sel, liveEta)
+  const eta = liveEta ?? liveRoutes[0]?.etaMin ?? route?.eta_min ?? null
 
   return (
     <div className="space-y-6 text-[#171717]">
@@ -40,7 +42,7 @@ export default function LiveMap() {
             hospitals={hospitals}
             incidents={incidents}
             focusIncident={sel}
-            routes={routesFor(sel)}
+            routes={liveRoutes}
             height={560}
             onSelectIncident={setSelectedId}
           />

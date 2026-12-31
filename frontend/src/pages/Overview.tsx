@@ -2,18 +2,20 @@ import { Siren, Truck, Building2, Clock, Camera, ShieldAlert, Radio, ArrowRight 
 import { useApp } from '../lib/store'
 import { Card, Stat, Badge, Empty, Spinner, SystemNote } from '../components/ui'
 import MapView from '../components/MapView'
-import { routesFor } from '../components/RouteHelpers'
+import { useLiveStreetRoutes } from '../components/RouteHelpers'
 import { CLOSED, fmtDT } from '../lib/api'
 
 export default function Overview({ go }: { go: (p: string) => void }) {
-  const { incidents, ambulances, hospitals, cameras, loading, selectedId, setSelectedId } = useApp()
-  if (loading && !incidents.length) return <Spinner />
-
+  const { incidents, ambulances, hospitals, cameras, loading, selectedId, setSelectedId, tracking } = useApp()
   const open = incidents.filter(i => !CLOSED.includes(i.status))
   const suspected = incidents.filter(i => i.status === 'suspected')
   const availableAmbs = ambulances.filter(a => a.status === 'available')
   const receivingHosps = hospitals.filter(h => h.receiving && h.status !== 'pending_verification')
   const focus = incidents.find(i => i.id === selectedId) ?? open[0] ?? null
+  const focusEta = focus ? tracking[focus.id]?.remaining_eta : null
+  const focusRoutes = useLiveStreetRoutes(focus, focusEta)
+
+  if (loading && !incidents.length) return <Spinner />
 
   const totalFreeBeds = hospitals.reduce((acc, h) => acc + (h.available_beds || 0), 0)
   const totalFreeIcu = hospitals.reduce((acc, h) => acc + (h.icu_beds || 0), 0)
@@ -94,7 +96,7 @@ export default function Overview({ go }: { go: (p: string) => void }) {
               hospitals={hospitals}
               incidents={incidents}
               focusIncident={focus}
-              routes={routesFor(focus)}
+              routes={focusRoutes}
               height={400}
               onSelectIncident={setSelectedId}
             />

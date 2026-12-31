@@ -116,14 +116,23 @@ export interface User {
   details?: Record<string, any> | null
 }
 
-export interface RouteInfo { coords: [number, number][]; distance_km: number; eta_min: number; simulated: boolean; label: string }
+export interface RouteInfo {
+  coords: [number, number][]
+  distance_km: number
+  eta_min: number
+  simulated: boolean
+  label: string
+  provider?: string
+  algorithm?: string
+  road_verified?: boolean
+}
 export interface Assignment {
   id: number; incident_id: number; ambulance_id: number; ambulance_code: string; driver_name: string; driver_phone?: string | null; status: string
   explanation: string; ranking: { code: string; eta_min: number; distance_km: number }[]
   scene_route: RouteInfo | null; hospital_route: RouteInfo | null; hospital_id: number | null
   hospital_name?: string | null; hospital_available_beds?: number | null; hospital_icu_beds?: number | null; hospital_phone?: string | null
   leg: string | null
-  leg_complete: boolean; remaining_eta: number | null; offered_at: string; responded_at: string | null
+  leg_complete: boolean; remaining_eta: number | null; offered_at: string; responded_at: string | null; completed_at?: string | null
 }
 export interface AiAnalysis {
   status: string
@@ -134,6 +143,7 @@ export interface AiAnalysis {
   total_frames_sampled?: number
   analyzed_frames?: number
   top_evidence_frames?: string[]
+  summary?: string
   notes?: string
 }
 

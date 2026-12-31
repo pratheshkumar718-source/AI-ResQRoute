@@ -138,35 +138,50 @@ def _route_simulated(a, b):
 
 # ---------- Real Road-Routing Providers ----------
 
-@lru_cache(maxsize=2048)
+_OSRM_CACHE: dict[tuple[tuple[float, float], tuple[float, float]], tuple[list[list[float]], float, float]] = {}
+_GH_CACHE: dict[tuple[tuple[float, float], tuple[float, float]], tuple[list[list[float]], float, float]] = {}
+
+
 def _osrm_route(a, b):
     """Calls OSRM routing API to get real road coordinates, distance and duration.
     Coordinates format: a=(lat, lng), b=(lat, lng).
     OSRM expects: {lng},{lat};{lng},{lat}.
+    Only successful responses are cached so transient network failures can recover.
     """
-    try:
-        url = f"{OSRM_ROUTING_URL}/route/v1/driving/{a[1]},{a[0]};{b[1]},{b[0]}?overview=full&geometries=geojson"
-        req = urllib.request.Request(url, headers={"User-Agent": "ResQRoute-AI/2.0 (+https://resqroute.ai)"})
-        with urllib.request.urlopen(req, timeout=3.5) as res:
-            if res.status != 200:
-                return None
-            data = json.loads(res.read().decode())
-            if data.get("code") == "Ok" and data.get("routes"):
-                r = data["routes"][0]
-                coords = [[round(lat, 6), round(lng, 6)] for lng, lat in r["geometry"]["coordinates"]]
-                dist_km = round(r["distance"] / 1000.0, 2)
-                eta_min = round(max(r["duration"] / 60.0, 0.5), 1)
-                return coords, dist_km, eta_min
-    except Exception as e:
-        logger.debug(f"OSRM road routing error for {a} -> {b}: {e}")
+    key = (a, b)
+    if key in _OSRM_CACHE:
+        return _OSRM_CACHE[key]
+
+    url = f"{OSRM_ROUTING_URL}/route/v1/driving/{a[1]},{a[0]};{b[1]},{b[0]}?overview=full&geometries=geojson"
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ResQRoute-AI/2.0 (+https://resqroute.ai)"})
+            with urllib.request.urlopen(req, timeout=6.0) as res:
+                if res.status != 200:
+                    continue
+                data = json.loads(res.read().decode())
+                if data.get("code") == "Ok" and data.get("routes"):
+                    r = data["routes"][0]
+                    coords = [[round(lat, 6), round(lng, 6)] for lng, lat in r["geometry"]["coordinates"]]
+                    dist_km = round(r["distance"] / 1000.0, 2)
+                    eta_min = round(max(r["duration"] / 60.0, 0.5), 1)
+                    result = (coords, dist_km, eta_min)
+                    if len(_OSRM_CACHE) >= 2048:
+                        _OSRM_CACHE.clear()
+                    _OSRM_CACHE[key] = result
+                    return result
+        except Exception as e:
+            logger.debug(f"OSRM road routing attempt {attempt + 1} failed for {a} -> {b}: {e}")
     return None
 
 
-@lru_cache(maxsize=1024)
 def _graphhopper_route(a, b):
     """Alternative road router using GraphHopper API if key is configured."""
     if not GRAPHHOPPER_API_KEY:
         return None
+    key = (a, b)
+    if key in _GH_CACHE:
+        return _GH_CACHE[key]
     try:
         params = urllib.parse.urlencode({
             "point": [f"{a[0]},{a[1]}", f"{b[0]},{b[1]}"],
@@ -178,14 +193,18 @@ def _graphhopper_route(a, b):
         }, doseq=True)
         url = f"https://graphhopper.com/api/1/route?{params}"
         req = urllib.request.Request(url, headers={"User-Agent": "ResQRoute-AI/2.0"})
-        with urllib.request.urlopen(req, timeout=3.5) as res:
+        with urllib.request.urlopen(req, timeout=6.0) as res:
             data = json.loads(res.read().decode())
             if data.get("paths"):
                 path = data["paths"][0]
                 coords = [[round(lat, 6), round(lng, 6)] for lng, lat in path["points"]["coordinates"]]
                 dist_km = round(path["distance"] / 1000.0, 2)
                 eta_min = round(max(path["time"] / 60000.0, 0.5), 1)
-                return coords, dist_km, eta_min
+                result = (coords, dist_km, eta_min)
+                if len(_GH_CACHE) >= 1024:
+                    _GH_CACHE.clear()
+                _GH_CACHE[key] = result
+                return result
     except Exception as e:
         logger.debug(f"GraphHopper road routing error: {e}")
     return None
