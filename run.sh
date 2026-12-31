@@ -8,3 +8,4 @@ cd "$(dirname "$0")"
 (cd backend && .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload) &
 BP=$!; trap "kill $BP" EXIT
 cd frontend && npm run dev -- --host 127.0.0.1
+# ResQRoute AI - repository update (2026-12-31)

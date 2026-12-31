@@ -293,3 +293,4 @@ def point_at(coords, cum, frac):
                 round(coords[k - 1][1] + (coords[k][1] - coords[k - 1][1]) * f, 6)
             ]
     return coords[-1]
+# ResQRoute AI - repository update (2026-12-31)

@@ -32,3 +32,4 @@ def test_evidence_endpoints_and_fallback(client, admin):
     assert fallback_resp.status_code == 200
     assert fallback_resp.headers.get("content-type") == "image/jpeg"
     assert len(fallback_resp.content) > 1000
+# ResQRoute AI - repository update (2026-12-31)

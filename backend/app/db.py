@@ -131,3 +131,4 @@ def get_db():
     finally:
         db.close()
 
+# ResQRoute AI - repository update (2026-12-31)

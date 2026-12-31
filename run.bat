@@ -47,3 +47,4 @@ echo  TO STOP: close the "ResQRoute Backend" and "ResQRoute Frontend" windows (o
 echo.
 pause
 
+REM ResQRoute AI - repository update (2026-12-31)

@@ -26,3 +26,4 @@ try:
 except Exception as e:
     print(f"[Supabase] Client init warning: {e}")
     supabase = None
+# ResQRoute AI - repository update (2026-12-31)

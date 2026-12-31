@@ -172,3 +172,4 @@ def test_scene_arrival_and_clinical_assessment_workflow(client, admin, d1):
     r_done = client.post(f"/api/assignments/{aid}/complete", headers=d1)
     assert r_done.status_code == 200
     assert r_done.json()["status"] == "completed"
+# ResQRoute AI - repository update (2026-12-31)

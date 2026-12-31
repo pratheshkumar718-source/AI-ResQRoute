@@ -143,3 +143,4 @@ def test_no_suitable_hospital_warning(client, admin):
     inc = client.post(f"/api/assignments/{a['id']}/assessment", json={"severity": "minor", "patients": 1, "needs": []}, headers=h).json()
     assert inc["hospital_warning"] and inc["recommended_hospital_id"] is None
     assert client.post(f"/api/assignments/{a['id']}/start-hospital-route", headers=h).status_code == 409
+# ResQRoute AI - repository update (2026-12-31)

@@ -162,3 +162,4 @@ export function AppProvider({ children }: { children: ReactNode }) {
     </C.Provider>
   )
 }
+// ResQRoute AI - repository update (2026-12-31)

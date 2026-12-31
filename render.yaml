@@ -75,3 +75,4 @@ services:
       - key: VITE_SUPABASE_PUBLISHABLE_KEY
         sync: false
 
+# ResQRoute AI - repository update (2026-12-31)

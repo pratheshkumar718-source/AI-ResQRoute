@@ -361,3 +361,4 @@ async def run_leg(aid: int, leg: str):
         db.commit()
     emit({"type": "assignment_updated", "incident_id": inc_id, "ambulance_id": amb_id, "level": "success",
           "message": f"{code} has reached the {'accident scene' if leg == 'scene' else 'hospital'} (simulated)"})
+# ResQRoute AI - repository update (2026-12-31)

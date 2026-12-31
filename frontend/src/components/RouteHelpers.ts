@@ -135,3 +135,4 @@ export function useLiveStreetRoutes(inc?: Incident | null): RouteLine[] {
 
   return routesFor(inc)
 }
+// ResQRoute AI - repository update (2026-12-31)

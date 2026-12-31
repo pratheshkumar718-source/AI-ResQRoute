@@ -83,3 +83,4 @@ export const ResQRouteLogo: React.FC<LogoProps> = ({
 
 export default ResQRouteLogo
 
+// ResQRoute AI - repository update (2026-12-31)

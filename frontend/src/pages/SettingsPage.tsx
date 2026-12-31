@@ -242,3 +242,4 @@ export default function SettingsPage() {
     </div>
   )
 }
+// ResQRoute AI - repository update (2026-12-31)

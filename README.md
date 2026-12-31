@@ -116,3 +116,4 @@ ResQRoute AI is fully pre-configured for Render deployment via the included `ren
 - Auth is a demo-grade token store (in memory); do not expose beyond localhost.
 - Video-file/webcam frames are analysed in the browser→backend each second; the backend also exposes `/api/camera/backend-snapshot` (OpenCV webcam capture).
 - Offers don't auto-expire; the dispatcher can "reassign" an unresponsive driver.
+<!-- ResQRoute AI - repository update (2026-12-31) -->

@@ -172,3 +172,4 @@ class EmergencyContact(Base):
     is_primary = Column(Boolean, default=False)
     created_at = Column(DateTime, default=now)
     user = relationship("User")
+# ResQRoute AI - repository update (2026-12-31)

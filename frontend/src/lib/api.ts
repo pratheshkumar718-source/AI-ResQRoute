@@ -195,3 +195,4 @@ export const activeAssignment = (i?: Incident | null) => i?.assignments.slice().
 export const CLOSED = ['completed', 'rejected']
 export const fmtTime = (s?: string | null) => (s ? new Date(s).toLocaleTimeString() : '—')
 export const fmtDT = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—')
+// ResQRoute AI - repository update (2026-12-31)

@@ -591,3 +591,4 @@ def process_video_file(video_bytes: bytes, camera_id: int = 1, threshold: float 
         except Exception:
             pass
 
+# ResQRoute AI - repository update (2026-12-31)

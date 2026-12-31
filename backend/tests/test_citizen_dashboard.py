@@ -202,3 +202,4 @@ def test_emergency_contacts_crud(client, citizen):
     # Verify final count
     final_contacts = client.get("/api/citizen/contacts", headers=citizen).json()
     assert not any(c["id"] == c2_id for c in final_contacts)
+# ResQRoute AI - repository update (2026-12-31)

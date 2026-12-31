@@ -193,3 +193,4 @@ def test_user_registration_and_login_flow(client):
     dup_resp = client.post("/api/auth/register", json=reg_payload)
     assert dup_resp.status_code == 400
     assert "already registered" in dup_resp.text.lower()
+# ResQRoute AI - repository update (2026-12-31)

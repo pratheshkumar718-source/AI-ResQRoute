@@ -11,3 +11,4 @@ const supabaseAnonKey =
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey)
 
+// ResQRoute AI - repository update (2026-12-31)
