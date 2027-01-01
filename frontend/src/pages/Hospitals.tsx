@@ -178,6 +178,11 @@ function HospCard({ h, canEdit, isAdmin }: { h: Hospital; canEdit: boolean; isAd
                               }}
                               className="w-full h-full object-cover group-hover:scale-105 transition"
                             />
+                            {e.simulated && (
+                              <span className="absolute top-0.5 left-0.5 bg-amber-100 text-amber-900 border border-amber-400 text-[8px] px-1 rounded font-bold">
+                                SIM
+                              </span>
+                            )}
                             <span className="absolute bottom-0 right-0 bg-black/70 text-[8px] px-0.5 rounded text-white font-mono">
                               #{idx + 1}
                             </span>

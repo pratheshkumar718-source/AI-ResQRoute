@@ -252,6 +252,11 @@ function Active({ inc }: { inc: Incident }) {
                         }}
                         className="aspect-video object-cover w-full group-hover:scale-105 transition"
                       />
+                      {e.simulated && (
+                        <span className="absolute top-0.5 left-0.5 bg-amber-100 text-amber-900 border border-amber-400 text-[8px] px-1 rounded font-bold">
+                          SIM
+                        </span>
+                      )}
                       <span className="absolute bottom-0.5 right-0.5 bg-black/70 text-[9px] px-1 rounded text-white font-mono">
                         #{idx + 1}
                       </span>
@@ -773,6 +778,11 @@ export default function Driver() {
                         }}
                         className="w-full h-full object-cover group-hover:scale-105 transition"
                       />
+                      {e.simulated && (
+                        <span className="absolute top-1 left-1 text-[8px] font-bold bg-amber-100 text-amber-900 border border-amber-400 px-1 rounded">
+                          SIMULATED
+                        </span>
+                      )}
                       <span className="absolute bottom-1 left-1.5 text-[9px] font-mono text-white font-bold bg-black/60 px-1 rounded">
                         Frame #{idx + 1} (+{idx * 3}s)
                       </span>
@@ -793,14 +803,14 @@ export default function Driver() {
                 </div>
               )}
 
-              {/* AI Detection Telemetry (>=90% Level) */}
-              <div className="p-2.5 rounded-lg bg-[#FAFBFD] border border-[#E2E8F0] flex items-center justify-between text-xs font-mono">
+              {/* AI Detection Telemetry */}
+              <div className="p-2.5 rounded-lg bg-[#FAFBFD] border border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
                 <span className="flex items-center gap-1.5 text-[#171717]">
                   <Activity className="w-3.5 h-3.5 text-[#173B68]" />
-                  <span>PyTorch ResNet-18</span>
+                  <span>{offer.i.source === 'ai_model' ? 'ResNet-18 / Optical Detector' : offer.i.source}</span>
                 </span>
                 <span className="text-[#173B68] font-bold bg-[#EBF2FA] px-2 py-0.5 rounded border border-[#356FA5]/30 text-[11px]">
-                  CONFIDENCE: {Math.round((offer.i.confidence ?? 0.94) * 100)}% (CROSSES 90% LEVEL)
+                  DECISION SCORE: {offer.i.confidence != null ? `${Math.round(offer.i.confidence * 100)}%` : 'Unavailable'}
                 </span>
               </div>
 

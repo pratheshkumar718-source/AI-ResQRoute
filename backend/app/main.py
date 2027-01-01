@@ -1,11 +1,10 @@
-import asyncio, hashlib, json, secrets, uuid, os
+import asyncio, json, logging, os, time, uuid
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, FileResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from . import core, routing, detection, gemini
@@ -13,54 +12,76 @@ import cv2
 from .core import *
 from .db import get_db, EVIDENCE, SessionLocal
 from .models import *
-from .seed import seed, h
+from .security import (
+    ALLOWED_REGISTRATION_ROLES,
+    create_token,
+    get_secret_salt,
+    hash_password,
+    parse_token,
+    verify_password,
+)
+from .seed import seed
 
-import time
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+logger = logging.getLogger("resqroute.api")
 
-TOKENS: dict[str, int] = {}
-SECRET_SALT = os.getenv("RESQ_SECRET_SALT", "resqroute-secure-token-secret-2026")
+MAX_VIDEO_UPLOAD_MB = max(1, int(os.getenv("MAX_VIDEO_UPLOAD_MB", "100")))
+MAX_IMAGE_UPLOAD_MB = max(1, int(os.getenv("MAX_IMAGE_UPLOAD_MB", "8")))
+MAX_VIDEO_BYTES = MAX_VIDEO_UPLOAD_MB * 1024 * 1024
+MAX_IMAGE_BYTES = MAX_IMAGE_UPLOAD_MB * 1024 * 1024
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
-def create_token(user_id: int) -> str:
-    ts = int(time.time())
-    data = f"{user_id}:{ts}:{SECRET_SALT}"
-    sig = hashlib.sha256(data.encode()).hexdigest()[:16]
-    tok = f"resq_{user_id}_{ts}_{sig}"
-    TOKENS[tok] = user_id
-    return tok
+async def read_validated_upload(
+    upload: UploadFile,
+    *,
+    allowed_exts: set[str],
+    allowed_mime_prefix: str,
+    max_bytes: int,
+    kind_label: str,
+) -> tuple[bytes, str]:
+    filename = upload.filename or ""
+    ext = Path(filename).suffix.lower()
+    content_type = (upload.content_type or "").split(";")[0].strip().lower()
 
+    if ext not in allowed_exts:
+        raise HTTPException(
+            415,
+            f"Unsupported {kind_label} file extension '{ext or 'none'}'. Allowed: {', '.join(sorted(allowed_exts))}",
+        )
+    if content_type and not (
+        content_type.startswith(allowed_mime_prefix) or content_type == "application/octet-stream"
+    ):
+        raise HTTPException(415, f"Unsupported {kind_label} content type '{content_type}'")
 
-def parse_token(tok: str) -> Optional[int]:
-    if not tok:
-        return None
-    clean = tok.strip().replace("Bearer ", "")
-    if clean in TOKENS:
-        return TOKENS[clean]
-    # Universal endless session parsing:
-    # 1. Any resq_{uid}_... token is accepted indefinitely without timeout
-    if clean.startswith("resq_"):
-        parts = clean.split("_")
-        if len(parts) >= 2:
-            try:
-                uid = int(parts[1])
-                TOKENS[clean] = uid
-                return uid
-            except Exception:
-                pass
-    # 2. Any mock_tok_ or db_tok_ from prototype/frontend session
-    if clean.startswith("mock_tok_") or clean.startswith("db_tok_"):
-        parts = clean.split("_")
-        for p in parts:
-            if p.isdigit() and int(p) < 100000:
-                uid = int(p)
-                TOKENS[clean] = uid
-                return uid
-        return 1
-    return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                413,
+                f"{kind_label.capitalize()} file exceeds {max_bytes // (1024 * 1024)} MB limit",
+            )
+        chunks.append(chunk)
+
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(422, f"Empty {kind_label} file received")
+    return data, ext
 
 
 @asynccontextmanager
 async def lifespan(app):
+    get_secret_salt()
     core.LOOP = asyncio.get_running_loop()
     seed()
     yield
@@ -91,14 +112,11 @@ async def get_evidence_file(filename: str):
     clean_fn = Path(filename).name
     p = EVIDENCE / clean_fn
     if not p.is_file():
-        img_bytes = detection.create_fallback_evidence_image(clean_fn)
-        try:
-            p.write_bytes(img_bytes)
-        except Exception:
-            pass
+        img_bytes = detection.create_unavailable_evidence_image(clean_fn)
         return Response(content=img_bytes, media_type="image/jpeg", headers={
             "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "public, max-age=3600"
+            "Cache-Control": "no-store",
+            "X-Evidence-Status": "unavailable",
         })
     return FileResponse(
         p,
@@ -115,16 +133,15 @@ async def get_evidence_file(filename: str):
 def user_dep(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)) -> User:
     if not authorization:
         raise HTTPException(401, "Not authenticated")
-    tok = authorization.replace("Bearer ", "").strip()
+    tok = authorization.strip()
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
     if not tok:
         raise HTTPException(401, "Not authenticated")
     uid = parse_token(tok)
-    u = db.get(User, uid) if uid else None
-    if not u and uid:
-        u = db.query(User).filter(User.id == uid).first()
-    if not u and tok:
-        # Resilient fallback so valid session tokens never get kicked out with 401
-        u = db.query(User).first()
+    if not uid:
+        raise HTTPException(401, "Invalid or expired authentication token")
+    u = db.get(User, uid)
     if not u:
         raise HTTPException(401, "Not authenticated")
     return u
@@ -173,7 +190,8 @@ def ser_user(u):
     if getattr(u, "details", None):
         try:
             det = json.loads(u.details) if isinstance(u.details, str) else u.details
-        except Exception:
+        except Exception as exc:
+            logger.debug("Invalid user details JSON for user_id=%s: %s", getattr(u, "id", None), exc)
             det = {}
     return {
         "id": u.id,
@@ -193,20 +211,37 @@ def login(b: Login, db: Session = Depends(get_db)):
     clean_user = b.username.strip().lower()
     try:
         u = db.query(User).filter_by(username=clean_user).first()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Database query retry on login for %s: %s", clean_user, exc)
         db.rollback()
         try:
             u = db.query(User).filter_by(username=clean_user).first()
-        except Exception:
+        except Exception as inner_exc:
+            logger.exception("Database failure on login: %s", inner_exc)
             raise HTTPException(503, "Database connection is temporarily busy. Please retry.")
 
-    if not u or u.password_hash != h(b.password):
+    if not u:
         raise HTTPException(401, "Invalid username or password")
+
+    valid_pw, needs_upgrade = verify_password(b.password, u.password_hash)
+    if not valid_pw:
+        raise HTTPException(401, "Invalid username or password")
+
+    if needs_upgrade:
+        try:
+            u.password_hash = hash_password(b.password)
+            db.commit()
+            logger.info("Upgraded legacy SHA-256 password hash to bcrypt for user '%s'", u.username)
+        except Exception as exc:
+            logger.warning("Failed to upgrade password hash for '%s': %s", u.username, exc)
+            db.rollback()
+
     tok = create_token(u.id)
     try:
         audit(db, u.username, "login", "user", u.id)
         db.commit()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Audit log failure on login for '%s': %s", u.username, exc)
         db.rollback()
     return {"token": tok, "user": ser_user(u)}
 
@@ -214,11 +249,17 @@ def login(b: Login, db: Session = Depends(get_db)):
 @app.post("/api/auth/register")
 def register(b: Register, db: Session = Depends(get_db)):
     clean_user = b.username.strip().lower()
+    clean_role = (b.role or "citizen").strip().lower()
+    if clean_role == "admin":
+        raise HTTPException(403, "Admin accounts cannot be self-registered")
+    if clean_role not in ALLOWED_REGISTRATION_ROLES:
+        raise HTTPException(422, f"Invalid role '{b.role}'. Allowed roles: {', '.join(sorted(ALLOWED_REGISTRATION_ROLES))}")
     if not clean_user or not b.password:
         raise HTTPException(400, "Username and password are required")
     try:
         existing = db.query(User).filter_by(username=clean_user).first()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Database query retry on register for %s: %s", clean_user, exc)
         db.rollback()
         existing = db.query(User).filter_by(username=clean_user).first()
 
@@ -226,12 +267,12 @@ def register(b: Register, db: Session = Depends(get_db)):
         raise HTTPException(400, "Username is already registered. Please choose another username.")
 
     amb_id = b.ambulance_id
-    if b.role == "driver" and not amb_id:
+    if clean_role == "driver" and not amb_id:
         first_amb = db.query(Ambulance).filter_by(status="available").first() or db.query(Ambulance).first()
         amb_id = first_amb.id if first_amb else 1
 
     hosp_id = b.hospital_id
-    if b.role == "hospital" and not hosp_id:
+    if clean_role == "hospital" and not hosp_id:
         first_hosp = db.query(Hospital).first()
         hosp_id = first_hosp.id if first_hosp else 1
 
@@ -241,9 +282,9 @@ def register(b: Register, db: Session = Depends(get_db)):
 
     u = User(
         username=clean_user,
-        password_hash=h(b.password),
+        password_hash=hash_password(b.password),
         name=b.name.strip() or clean_user,
-        role=b.role,
+        role=clean_role,
         ambulance_id=amb_id,
         hospital_id=hosp_id,
         email=clean_email,
@@ -257,7 +298,8 @@ def register(b: Register, db: Session = Depends(get_db)):
     try:
         audit(db, u.username, "register", "user", u.id)
         db.commit()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Audit log failure on register for '%s': %s", u.username, exc)
         db.rollback()
     return {"token": tok, "user": ser_user(u)}
 
@@ -446,68 +488,86 @@ async def citizen_report(
 
     # 1. Handle optional direct photo upload
     if photo and photo.filename:
-        photo_bytes = await photo.read()
-        if photo_bytes and len(photo_bytes) <= 15_000_000:
-            photo_fn = f"citizen_photo_{inc.id}_{uuid.uuid4().hex[:8]}.jpg"
-            photo_path = EVIDENCE / photo_fn
-            photo_path.write_bytes(photo_bytes)
-            db.add(Evidence(incident_id=inc.id, filename=photo_fn, seq=1))
-            evidence_paths.append(photo_path)
+        photo_bytes, photo_ext = await read_validated_upload(
+            photo,
+            allowed_exts=ALLOWED_IMAGE_EXTS,
+            allowed_mime_prefix="image/",
+            max_bytes=MAX_IMAGE_BYTES,
+            kind_label="image",
+        )
+        photo_fn = f"citizen_photo_{inc.id}_{uuid.uuid4().hex[:8]}{photo_ext}"
+        photo_path = EVIDENCE / photo_fn
+        photo_path.write_bytes(photo_bytes)
+        db.add(Evidence(incident_id=inc.id, filename=photo_fn, seq=1, simulated=False))
+        evidence_paths.append(photo_path)
 
     # 2. Handle optional accident video
     ai_result = None
 
     if video and video.filename:
-        v_ext = Path(video.filename).suffix.lower()
-        if v_ext not in (".mp4", ".mov", ".webm", ".avi", ".mkv"):
-            v_ext = ".mp4"
+        video_bytes, v_ext = await read_validated_upload(
+            video,
+            allowed_exts=ALLOWED_VIDEO_EXTS,
+            allowed_mime_prefix="video/",
+            max_bytes=MAX_VIDEO_BYTES,
+            kind_label="video",
+        )
         video_fn = f"citizen_video_{inc.id}_{uuid.uuid4().hex[:8]}{v_ext}"
         video_path = EVIDENCE / video_fn
-        video_bytes = await video.read()
-        if len(video_bytes) > 60_000_000:
-            raise HTTPException(413, "Video file exceeds 60MB limit")
         video_path.write_bytes(video_bytes)
         inc.video_url = f"/evidence/{video_fn}"
 
-        # Run AI Video Analysis using trained ResNet-18 model
+        # Run AI Video Analysis off the event loop using trained ResNet-18 model / motion fallback
         try:
-            analysis = detection.detector.analyse_video(video_path, max_samples=24, sample_interval_s=0.8)
+            analysis = await asyncio.to_thread(
+                detection.detector.analyse_video,
+                video_path,
+                24,
+                0.8,
+            )
             samples = analysis.get("samples", [])
-            inc.confidence = analysis.get("confidence", 0.50)
-            
+            inc.confidence = analysis.get("confidence")
+
             # Save top 6 evidence frames extracted from the video
             for idx, s in enumerate(samples[:6]):
                 frame_fn = f"citizen_frame_{inc.id}_{idx+1}_{uuid.uuid4().hex[:6]}.jpg"
                 frame_path = EVIDENCE / frame_fn
                 cv2.imwrite(str(frame_path), s["frame"])
-                db.add(Evidence(incident_id=inc.id, filename=frame_fn, seq=len(inc.evidence) + idx + 1))
+                db.add(Evidence(incident_id=inc.id, filename=frame_fn, seq=len(inc.evidence) + idx + 1, simulated=False))
                 evidence_paths.append(frame_path)
 
             ai_result = {
                 "status": "completed",
                 "category": analysis.get("category", "Accident event detected"),
-                "confidence": analysis.get("confidence", 0.85),
+                "confidence": analysis.get("confidence"),
+                "raw_model_probability": analysis.get("raw_model_probability"),
+                "inference_source": analysis.get("inference_source"),
                 "frames_analyzed": analysis.get("frames_analyzed", len(samples)),
                 "evidence_count": min(6, len(samples)),
                 "video_url": inc.video_url
             }
             inc.ai_analysis = json.dumps(ai_result)
         except Exception as ex:
+            logger.exception("Citizen video analysis failed for incident %s: %s", inc.id, ex)
             ai_result = {
                 "status": "error",
                 "category": "Inconclusive / insufficient evidence",
-                "confidence": 0.50,
+                "confidence": None,
+                "raw_model_probability": None,
+                "inference_source": "error",
                 "error": str(ex),
                 "video_url": inc.video_url
             }
             inc.ai_analysis = json.dumps(ai_result)
     else:
         # Report submitted without video
-        inc.confidence = 0.85 if priority == "critical" else 0.70
+        inc.confidence = None
         ai_result = {
             "status": "manual_report",
             "category": "Inconclusive / insufficient evidence (No video provided)",
             "confidence": None,
+            "raw_model_probability": None,
+            "inference_source": "none",
             "notes": "Citizen emergency report submitted without video recording. Visual verification required."
         }
         inc.ai_analysis = json.dumps(ai_result)
@@ -522,9 +582,10 @@ async def citizen_report(
         "description": description
     }
     try:
-        gemini_summary = gemini.analyze_incident_evidence(evidence_paths, metadata_dict)
+        gemini_summary = await asyncio.to_thread(gemini.analyze_incident_evidence, evidence_paths, metadata_dict)
         inc.gemini_analysis = json.dumps(gemini_summary)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Gemini analysis unavailable for citizen incident %s: %s", inc.id, exc)
         inc.gemini_analysis = json.dumps({
             "status": "unavailable",
             "ai_generated": True,
@@ -542,6 +603,7 @@ async def citizen_report(
     emit({
         "type": "incident_created",
         "incident_id": inc.id,
+        "reported_by_user_id": inc.reported_by_user_id,
         "level": "warning",
         "message": f"🚨 NEW CITIZEN ACCIDENT REPORT #{inc.id} at {location_name}! Category: {ai_result.get('category')}. Awaiting verification."
     })
@@ -631,16 +693,20 @@ def delete_contact(cid: int, db: Session = Depends(get_db), u: User = Depends(us
 @app.post("/api/incidents/{iid}/evidence")
 async def add_evidence(iid: int, file: UploadFile = File(...), db: Session = Depends(get_db), u: User = Depends(need())):
     inc = get_or_404(db, Incident, iid)
-    data = await file.read()
-    if not data or len(data) > 8_000_000:
-        raise HTTPException(422, "Empty or too large image")
-    fn = f"inc{iid}_{uuid.uuid4().hex[:8]}.jpg"
+    data, ext = await read_validated_upload(
+        file,
+        allowed_exts=ALLOWED_IMAGE_EXTS,
+        allowed_mime_prefix="image/",
+        max_bytes=MAX_IMAGE_BYTES,
+        kind_label="image",
+    )
+    fn = f"inc{iid}_{uuid.uuid4().hex[:8]}{ext}"
     (EVIDENCE / fn).write_bytes(data)
     seq = len(inc.evidence) + 1
-    db.add(Evidence(incident_id=iid, filename=fn, seq=seq))
+    db.add(Evidence(incident_id=iid, filename=fn, seq=seq, simulated=False))
     audit(db, u.username, "evidence_uploaded", "incident", iid, fn); db.commit()
     emit({"type": "evidence_added", "incident_id": iid, "message": f"Evidence image {seq} available for incident #{iid}", "level": "info"})
-    return {"ok": True, "seq": seq, "url": f"/evidence/{fn}", "filename": fn}
+    return {"ok": True, "seq": seq, "url": f"/evidence/{fn}", "filename": fn, "simulated": False}
 
 
 class Verify(BaseModel):
@@ -1084,7 +1150,7 @@ def complete(aid: int, db: Session = Depends(get_db), u: User = Depends(need("dr
 
 
 @app.post("/api/incidents/{iid}/police-corridor")
-def toggle_police_corridor(iid: int, db: Session = Depends(get_db), u: User = Depends(user_dep)):
+def toggle_police_corridor(iid: int, db: Session = Depends(get_db), u: User = Depends(need("police"))):
     inc = get_or_404(db, Incident, iid)
     inc.green_corridor = not getattr(inc, "green_corridor", False)
     status_str = "ACTIVE (GREEN CORRIDOR PRIORITY)" if inc.green_corridor else "DEACTIVATED (STANDARD TRAFFIC)"
@@ -1181,8 +1247,8 @@ def update_ambulance_location(amb_id: int, b: LocationUpdate, db: Session = Depe
                 # If within 50 meters, mark leg complete
                 if rem_route["distance_km"] <= 0.05:
                     asg.leg_complete = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to recalculate ETA during GPS update for ambulance %s: %s", amb.code, exc)
 
     db.commit()
 
@@ -1245,7 +1311,7 @@ def register_hospital(b: HospitalRegister, db: Session = Depends(get_db)):
     db.flush()
     user = User(
         username=b.username,
-        password_hash=h(b.password),
+        password_hash=hash_password(b.password),
         name=f"{b.name} Emergency Unit",
         role="hospital",
         hospital_id=hosp.id
@@ -1286,8 +1352,9 @@ def reject_hospital(hid: int, db: Session = Depends(get_db), u: User = Depends(n
 
 
 @app.post("/api/assignments/{aid}/timeout")
-def timeout_assignment(aid: int, db: Session = Depends(get_db), u: User = Depends(user_dep)):
+def timeout_assignment(aid: int, db: Session = Depends(get_db), u: User = Depends(need("police", "driver"))):
     a = get_or_404(db, Assignment, aid)
+    own_check(u, a)
     if a.status != "offered":
         return ser_inc(db.get(Incident, a.incident_id))
     code = a.ambulance.code
@@ -1363,8 +1430,8 @@ def get_log_folders(db: Session = Depends(get_db), u: User = Depends(user_dep)):
                         "detail": data.get("driver_notes") or data.get("notes") or f"Incident #{data.get('incident_id')} recorded",
                         "data": data
                     })
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to read log file %s: %s", f, exc)
     return {"folders": folders, "records": file_records}
 
 
@@ -1412,7 +1479,7 @@ def simulate_detection(b: SimulateAccidentIn, db: Session = Depends(get_db), u: 
     for seq, frame_bytes in enumerate(frames, start=1):
         fn = f"inc{inc.id}_{uuid.uuid4().hex[:8]}.jpg"
         (EVIDENCE / fn).write_bytes(frame_bytes)
-        db.add(Evidence(incident_id=inc.id, filename=fn, seq=seq))
+        db.add(Evidence(incident_id=inc.id, filename=fn, seq=seq, simulated=True))
 
     # 1. Nearest Ambulance Assignment
     asg = dispatch(db, inc, "PyTorch Deep Learning Surveillance (Simulation)")
@@ -1460,8 +1527,15 @@ async def detect_frame(
     threshold: float = Form(0.90),
     u: User = Depends(need())
 ):
+    img_bytes, _ = await read_validated_upload(
+        file,
+        allowed_exts=ALLOWED_IMAGE_EXTS,
+        allowed_mime_prefix="image/",
+        max_bytes=MAX_IMAGE_BYTES,
+        kind_label="image",
+    )
     try:
-        return detection.detector.analyse(camera_id, await file.read(), threshold=threshold)
+        return await asyncio.to_thread(detection.detector.analyse, camera_id, img_bytes, threshold)
     except ValueError as e:
         raise HTTPException(422, str(e))
 
@@ -1475,19 +1549,27 @@ async def detect_upload_video(
     u: User = Depends(need()),
     db: Session = Depends(get_db)
 ):
-    video_bytes = await file.read()
-    if not video_bytes:
-        raise HTTPException(400, "Empty video file received")
+    video_bytes, _ = await read_validated_upload(
+        file,
+        allowed_exts=ALLOWED_VIDEO_EXTS,
+        allowed_mime_prefix="video/",
+        max_bytes=MAX_VIDEO_BYTES,
+        kind_label="video",
+    )
 
-    analysis = detection.process_video_file(video_bytes, camera_id=camera_id, threshold=threshold)
+    analysis = await asyncio.to_thread(detection.process_video_file, video_bytes, camera_id, threshold)
     evidence_bytes = analysis.pop("_evidence_bytes", [])
+    simulated_evidence_bytes = analysis.pop("_simulated_evidence_bytes", [])
 
     incident_data = None
     if analysis.get("accident_detected") and auto_dispatch:
-        cam = db.query(Camera).get(camera_id)
+        cam = db.get(Camera, camera_id)
         loc_name = cam.location_name if cam else "Live Camera Feed Sector"
         lat = cam.lat if cam else 13.0690
         lng = cam.lng if cam else 80.2520
+        peak_prob = analysis.get("peak_probability")
+        raw_prob = analysis.get("raw_model_probability")
+        inf_source = analysis.get("inference_source", "motion_fallback")
 
         # Create incident
         inc = Incident(
@@ -1498,24 +1580,31 @@ async def detect_upload_video(
             status="dispatching",
             priority="critical",
             source="ai_model",
-            confidence=analysis.get("peak_probability", 0.94),
-            notes=f"Collision detected from uploaded live footage at T+{analysis.get('peak_timestamp_s', 0)}s with {round(analysis.get('peak_probability', 0.94)*100)}% PyTorch confidence",
+            confidence=peak_prob,
+            notes=(
+                f"Collision detected from uploaded live footage at T+{analysis.get('peak_timestamp_s', 0)}s "
+                f"via {inf_source} (decision score: {round((peak_prob or 0) * 100, 1)}%, "
+                f"raw model score: {f'{round(raw_prob * 100, 1)}%' if raw_prob is not None else 'n/a'})"
+            ),
             police_notified=True,
             green_corridor=True
         )
         db.add(inc)
         db.flush()
 
-        # Save extracted evidence frames (fill with burst frames if fewer than 6)
-        if not evidence_bytes or len(evidence_bytes) < 6:
-            extra = detection.generate_accident_evidence_frames(camera_id, confidence=analysis.get("peak_probability", 0.94), location_name=loc_name, num_frames=6)
-            evidence_bytes = (evidence_bytes + extra)[:6]
-
-        for idx, fbytes in enumerate(evidence_bytes[:6], 1):
+        # Save real extracted evidence frames first, then fill remaining slots (up to 6) with watermarked simulated frames
+        saved_count = 0
+        for fbytes in evidence_bytes[:6]:
+            saved_count += 1
             fid = f"inc{inc.id}_{uuid.uuid4().hex[:8]}.jpg"
-            dest = EVIDENCE / fid
-            dest.write_bytes(fbytes)
-            db.add(Evidence(incident_id=inc.id, filename=fid, seq=idx))
+            (EVIDENCE / fid).write_bytes(fbytes)
+            db.add(Evidence(incident_id=inc.id, filename=fid, seq=saved_count, simulated=False))
+
+        for fbytes in simulated_evidence_bytes[: max(0, 6 - saved_count)]:
+            saved_count += 1
+            fid = f"inc{inc.id}_{uuid.uuid4().hex[:8]}.jpg"
+            (EVIDENCE / fid).write_bytes(fbytes)
+            db.add(Evidence(incident_id=inc.id, filename=fid, seq=saved_count, simulated=True))
 
         # Automated ambulance & hospital allocation
         asg = dispatch(db, inc, "Uploaded Video Neural Surveillance")
@@ -1534,24 +1623,26 @@ async def detect_upload_video(
                 track(db, inc.id, asg.id, "hospital_assigned",
                       f"Nearest hospital assigned via Dijkstra shortest path: {hosp_name} ({hosp_beds} beds free, {top_h['hospital']['icu_beds']} ICU, Dijkstra ETA {top_h['eta_min']} min)")
 
+        conf_pct_str = f"{round((peak_prob or 0) * 100, 1)}%"
+        raw_pct_str = f"{round(raw_prob * 100, 1)}%" if raw_prob is not None else "n/a"
         audit(db, u.username, "video_accident_dispatched", "incident", inc.id,
-              f"Accident detected from uploaded video footage. Peak confidence: {round(analysis.get('peak_probability', 0.94)*100)}%.")
+              f"source={inf_source} decision_score={conf_pct_str} raw_model_probability={raw_pct_str}")
         track(db, inc.id, asg.id if asg else None, "detected",
-              f"PyTorch Deep Learning Model (resqroute_accident_model.pt) detected collision from uploaded footage with {round(analysis.get('peak_probability', 0.94)*100)}% confidence.")
+              f"{inf_source} detected collision from uploaded footage (decision score: {conf_pct_str}, raw model score: {raw_pct_str}).")
         track(db, inc.id, asg.id if asg else None, "police_alerted",
-              f"Traffic Police alerted with collision spot ({loc_name} at {lat:.4f}, {lng:.4f}) and {len(evidence_bytes[:6])} burst camera evidence frames. Green Corridor priority route requested.")
+              f"Traffic Police alerted with collision spot ({loc_name} at {lat:.4f}, {lng:.4f}) and {saved_count} evidence frames. Green Corridor priority route requested.")
         db.commit()
         db.refresh(inc)
 
         unit_str = asg.ambulance.code if asg and asg.ambulance else "AMB-01"
 
         emit({"type": "incident_created", "incident_id": inc.id, "level": "error",
-              "message": f"🚨 COLLISION DETECTED in Uploaded Video ({round(analysis.get('peak_probability', 0.94)*100)}% >= 90% level)! {unit_str} dispatched & Nearest Hospital assigned via Dijkstra: {hosp_name} ({hosp_beds} seats free)!"})
+              "message": f"🚨 COLLISION DETECTED in Uploaded Video ({conf_pct_str} via {inf_source})! {unit_str} dispatched & Nearest Hospital assigned: {hosp_name} ({hosp_beds} beds free)!"})
         emit({"type": "police_alert", "incident_id": inc.id, "level": "warning",
               "message": f"🚔 TRAFFIC POLICE ALERT: Collision at {loc_name}! Evidence screenshots ready. Green Corridor priority active for {unit_str}."})
         if asg:
             emit({"type": "assignment_updated", "incident_id": inc.id, "ambulance_id": asg.ambulance_id,
-                  "message": f"Emergency Dispatch Call for {unit_str}: Accident at {loc_name}. 6 screenshots transmitted. Assigned Hospital: {hosp_name} ({hosp_beds} Beds Free).", "level": "warning"})
+                  "message": f"Emergency Dispatch Call for {unit_str}: Accident at {loc_name}. Evidence transmitted. Assigned Hospital: {hosp_name} ({hosp_beds} Beds Free).", "level": "warning"})
 
         incident_data = ser_inc(inc)
 
@@ -1572,7 +1663,7 @@ def get_detection_threshold():
 
 
 @app.post("/api/detection/threshold")
-def set_detection_threshold(body: dict, u: User = Depends(need(["admin", "police"]))):
+def set_detection_threshold(body: dict, u: User = Depends(need("police"))):
     global _current_threshold
     val = float(body.get("threshold", DEFAULT_THRESHOLD))
     val = max(0.50, min(0.99, val))
@@ -1619,24 +1710,41 @@ def backend_snap(u: User = Depends(need())):
 
 @app.post("/api/demo/reset")
 def demo_reset(u: User = Depends(need())):
-    TOKENS_BACKUP = dict(TOKENS)
     seed(reset=True)
-    TOKENS.update(TOKENS_BACKUP)
     detection.detector.reset()
     emit({"type": "reset", "message": "Demo data was reset", "level": "info"})
     return {"ok": True}
 
 
 @app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket):
-    await manager.connect(ws)
+async def ws_endpoint(ws: WebSocket, token: Optional[str] = None):
+    auth_header = ws.headers.get("authorization")
+    raw_tok = token or auth_header
+    uid = parse_token(raw_tok)
+    if not uid:
+        await ws.close(code=1008, reason="Authentication required")
+        return
+    with SessionLocal() as db:
+        u = db.get(User, uid)
+        if not u:
+            await ws.close(code=1008, reason="Authentication required")
+            return
+        meta = {
+            "user_id": u.id,
+            "role": u.role,
+            "ambulance_id": u.ambulance_id,
+            "hospital_id": u.hospital_id,
+        }
+
+    await manager.connect(ws, meta)
     try:
         await ws.send_json({"type": "hello", "message": "connected"})
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
         manager.drop(ws)
-    except Exception:
+    except Exception as exc:
+        logger.debug("WebSocket error for user_id=%s: %s", meta.get("user_id"), exc)
         manager.drop(ws)
 
 

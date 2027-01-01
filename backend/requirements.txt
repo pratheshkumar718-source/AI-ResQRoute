@@ -11,5 +11,7 @@ torch>=2.0.0
 torchvision>=0.15.0
 Pillow>=9.0.0
 psycopg2-binary>=2.9
+bcrypt>=4.1.0
+python-dotenv>=1.0.0
 
 # ResQRoute AI - repository update (2026-12-31)

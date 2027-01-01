@@ -202,9 +202,9 @@ const IncInfo = ({ i }: { i: Incident }) => (
     <div className="text-xs text-slate-700 space-y-1">
       <div><b>Location:</b> {i.location_name}</div>
       <div>
-        <b>AI Detection Confidence:</b>{' '}
+        <b>Decision score:</b>{' '}
         <span className="font-bold text-[#198754]">
-          {i.confidence != null ? `${Math.round(i.confidence * 100)}%` : '94% (AI Model)'}
+          {i.confidence != null ? `${Math.round(i.confidence * 100)}%` : 'Unavailable'}
         </span>
       </div>
       <div><b>Camera Source:</b> {i.camera_name || 'CAM-01 Optical Feed'}</div>

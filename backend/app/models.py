@@ -83,6 +83,7 @@ class Evidence(Base):
     incident_id = Column(Integer, ForeignKey("incidents.id"))
     filename = Column(String)
     seq = Column(Integer, default=1)
+    simulated = Column(Boolean, default=False)
     captured_at = Column(DateTime, default=now)
 
 

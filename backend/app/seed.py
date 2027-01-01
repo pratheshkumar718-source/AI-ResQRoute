@@ -1,12 +1,12 @@
 """Database init + demo seed. Run: python -m app.seed   (add --reset to wipe)."""
-import hashlib, sys, uuid, json
+import sys, json
 from .db import Base, engine, SessionLocal, EVIDENCE
 from .models import *
-from . import detection
+from .security import hash_password
 
 
 def h(p):
-    return hashlib.sha256(("resq-demo-salt:" + p).encode()).hexdigest()
+    return hash_password(p)
 
 
 def seed(reset=False):

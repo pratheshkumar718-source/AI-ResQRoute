@@ -76,16 +76,17 @@ export default function Login({
   initialMode = 'login',
   isModal = false,
 }: LoginProps) {
-  const { login, register, hospitals } = useApp()
+  const { login, register, authNotice, clearAuthNotice } = useApp()
   const initial = PORTAL_ROLES.find(r => r.id === initialRole) || PORTAL_ROLES[3]
+  const registerRoles = PORTAL_ROLES.filter(r => r.id !== 'admin')
 
   const [mode, setMode] = useState<'login' | 'register'>(initialMode)
   const [selectedRole, setSelectedRole] = useState(initial)
   const [u, setU] = useState(initial.u)
   const [p, setP] = useState(initial.p)
 
-  // Registration essential fields
-  const [regRole, setRegRole] = useState(initialRole)
+  // Registration essential fields (admin cannot be self-registered)
+  const [regRole, setRegRole] = useState(initialRole === 'admin' ? 'citizen' : initialRole)
   const [regName, setRegName] = useState('')
   const [regUser, setRegUser] = useState('')
   const [regPass, setRegPass] = useState('')
@@ -111,9 +112,6 @@ export default function Login({
   const [precinct, setPrecinct] = useState('Central Traffic Division')
   const [patrolZone, setPatrolZone] = useState('Zone 4 Arterial Corridor')
 
-  const [stationId, setStationId] = useState('DISPATCH-HQ-01')
-  const [agency, setAgency] = useState('Central Operations Command')
-
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
@@ -133,6 +131,7 @@ export default function Login({
     setSuccessMsg('')
     try {
       await login(u, p)
+      clearAuthNotice()
       if (onSuccess) onSuccess()
     } catch (x: any) {
       setErr(x.message || 'Authentication failed. Please verify credentials.')
@@ -169,9 +168,6 @@ export default function Login({
       details.badge_number = badgeNumber.trim() || 'TN-TP-SERVICE-ID'
       details.precinct = precinct.trim()
       details.patrol_zone = patrolZone.trim()
-    } else if (regRole === 'admin') {
-      details.station_id = stationId.trim()
-      details.agency = agency.trim()
     }
 
     try {
@@ -261,6 +257,7 @@ export default function Login({
       </div>
 
       <div className="p-6 space-y-5 overflow-y-auto flex-1">
+        {authNotice && <Alert kind="warn">{authNotice}</Alert>}
         {mode === 'login' ? (
           <>
             {/* Role Portals */}
@@ -385,7 +382,7 @@ export default function Login({
                 1. Select Stakeholder Role
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {PORTAL_ROLES.map(r => {
+                {registerRoles.map(r => {
                   const active = regRole === r.id
                   const Icon = r.icon
                   return (
@@ -583,27 +580,6 @@ export default function Login({
                       className="w-full bg-white border border-[#CBD5E1] rounded-lg px-3 py-2 text-sm text-[#171717]"
                       value={patrolZone}
                       onChange={e => setPatrolZone(e.target.value)}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {regRole === 'admin' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[11px] font-medium text-[#171717] block mb-1">Station ID</label>
-                    <input
-                      className="w-full bg-white border border-[#CBD5E1] rounded-lg px-3 py-2 text-sm text-[#171717]"
-                      value={stationId}
-                      onChange={e => setStationId(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] font-medium text-[#171717] block mb-1">Agency Name</label>
-                    <input
-                      className="w-full bg-white border border-[#CBD5E1] rounded-lg px-3 py-2 text-sm text-[#171717]"
-                      value={agency}
-                      onChange={e => setAgency(e.target.value)}
                     />
                   </div>
                 </div>

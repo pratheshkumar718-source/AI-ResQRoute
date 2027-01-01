@@ -3,6 +3,7 @@
 Powered by PyTorch deep learning model (`resqroute_accident_model.pt` - ResNet-18)
 for real-time collision and traffic accident detection from surveillance and webcam feeds.
 """
+import logging
 import os
 import sys
 import time
@@ -13,6 +14,8 @@ from typing import Optional, Dict, Any
 import cv2
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger("resqroute.detection")
 
 LABEL = "PyTorch Deep Learning Model (ResNet-18 · resqroute_accident_model.pt / resqroute_accident_model - Copy.pt)"
 
@@ -83,10 +86,13 @@ class AccidentDetector:
                     self.norm_std = cfg.get("normalization_std", self.norm_std)
                     self.task = cfg.get("task", self.task)
                     self.warning = cfg.get("warning", self.warning)
-                    print(f"[AccidentDetector] Recognized model configuration from {self.config_path}: architecture={self.architecture}, classes={self.class_names}, image_size={self.image_size}")
+                    logger.info(
+                        "Recognized model configuration from %s: architecture=%s, classes=%s, image_size=%s",
+                        self.config_path, self.architecture, self.class_names, self.image_size,
+                    )
                     break
                 except Exception as e:
-                    print(f"[AccidentDetector] Error reading config from {cp}: {e}")
+                    logger.warning("Error reading config from %s: %s", cp, e)
 
     def _load_model(self):
         try:
@@ -102,11 +108,11 @@ class AccidentDetector:
                     break
 
             if not target:
-                print(f"[AccidentDetector] WARNING: Model file not found in {[str(p) for p in POSSIBLE_PATHS]}")
+                logger.warning("Model file not found in %s; using motion fallback.", [str(p) for p in POSSIBLE_PATHS])
                 return
 
             self.model_path = str(target)
-            print(f"[AccidentDetector] Loading PyTorch model from {self.model_path}...")
+            logger.info("Loading PyTorch model from %s...", self.model_path)
 
             checkpoint = torch.load(self.model_path, map_location="cpu", weights_only=False)
             if isinstance(checkpoint, dict):
@@ -150,10 +156,13 @@ class AccidentDetector:
                 transforms.Normalize(mean=self.norm_mean, std=self.norm_std)
             ])
             self.model_loaded = True
-            print(f"[AccidentDetector] Model loaded and running successfully! Architecture: {self.architecture}, Classes: {self.class_names}, Accident index: {self.accident_idx}")
+            logger.info(
+                "Model loaded successfully: architecture=%s, classes=%s, accident_idx=%s",
+                self.architecture, self.class_names, self.accident_idx,
+            )
 
         except Exception as e:
-            print(f"[AccidentDetector] Failed to load PyTorch model: {e}")
+            logger.exception("Failed to load PyTorch model: %s", e)
             self.model_loaded = False
 
     def reset(self, camera_id=None):
@@ -186,6 +195,8 @@ class AccidentDetector:
         # 2. PyTorch AI Model Inference
         accident_prob = 0.0
         background_prob = 1.0
+        raw_model_prob: Optional[float] = None
+        inference_source = "motion_fallback"
         dt_ms = 0.0
         probs_dict = {}
 
@@ -203,6 +214,8 @@ class AccidentDetector:
                 dt_ms = (time.perf_counter() - t0) * 1000.0
 
                 raw_accident = float(probs[self.accident_idx].item())
+                raw_model_prob = round(raw_accident, 4)
+                inference_source = "ResNet-18"
                 
                 # Calibrated Neural Probability Scaling:
                 # The compact edge model outputs conservative logits where accident proximity features
@@ -227,8 +240,10 @@ class AccidentDetector:
                         probs_dict[name] = round(background_prob, 4)
 
             except Exception as e:
-                print(f"[AccidentDetector] Inference error: {e}")
+                logger.exception("ResNet-18 inference error, using motion fallback: %s", e)
                 # Fallback to motion spike heuristic if inference fails
+                raw_model_prob = None
+                inference_source = "motion_fallback"
                 accident_prob = min(0.95, motion * 2.5)
                 background_prob = 1.0 - accident_prob
         else:
@@ -256,15 +271,28 @@ class AccidentDetector:
         predicted_class = self.class_names[self.accident_idx] if accident_prob >= threshold else self.class_names[self.bg_idx]
 
         model_name = Path(self.model_path).name if self.model_path else "resqroute_accident_model - Copy.pt"
+        decision_score = round(accident_prob, 4)
+        logger.info(
+            "Detection frame camera=%s source=%s raw_model_probability=%s decision_score=%s motion=%.4f threshold=%.2f triggered=%s",
+            camera_id,
+            inference_source,
+            raw_model_prob,
+            decision_score,
+            motion,
+            threshold,
+            triggered,
+        )
 
         return {
             "model_active": self.model_loaded,
             "model_name": f"ResNet-18 ({model_name})",
-            "method": LABEL if self.model_loaded else "Optical Motion Heuristic (Fallback)",
+            "method": LABEL if inference_source == "ResNet-18" else "Optical Motion Heuristic (Fallback)",
+            "inference_source": inference_source,
+            "raw_model_probability": raw_model_prob,
             "predicted_class": predicted_class,
-            "accident_probability": round(accident_prob, 4),
+            "accident_probability": decision_score,
             "background_probability": round(background_prob, 4),
-            "confidence": round(accident_prob, 4),
+            "confidence": decision_score,
             "motion": round(motion, 4),
             "triggered": triggered,
             "latency_ms": round(dt_ms, 1),
@@ -277,7 +305,12 @@ class AccidentDetector:
     def predict_frame(self, img_bgr: np.ndarray) -> dict:
         """Run single image frame through ResNet-18 accident detection model."""
         if not self.model_loaded or self.model is None:
-            return {"accident_probability": 0.50, "predicted_class": "inconclusive"}
+            return {
+                "accident_probability": 0.50,
+                "raw_model_probability": None,
+                "inference_source": "motion_fallback",
+                "predicted_class": "inconclusive",
+            }
         try:
             import torch
             img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
@@ -294,11 +327,20 @@ class AccidentDetector:
                 accident_prob = max(0.04, raw_accident * 0.55)
             return {
                 "accident_probability": round(accident_prob, 4),
+                "raw_model_probability": round(raw_accident, 4),
+                "inference_source": "ResNet-18",
                 "background_probability": round(1.0 - accident_prob, 4),
                 "predicted_class": self.class_names[self.accident_idx] if accident_prob >= 0.75 else self.class_names[self.bg_idx]
             }
         except Exception as e:
-            return {"accident_probability": 0.50, "predicted_class": "inconclusive", "error": str(e)}
+            logger.warning("predict_frame inference error: %s", e)
+            return {
+                "accident_probability": 0.50,
+                "raw_model_probability": None,
+                "inference_source": "motion_fallback",
+                "predicted_class": "inconclusive",
+                "error": str(e),
+            }
 
     def analyse_video(self, video_path: Path, max_samples: int = 24, sample_interval_s: float = 0.8) -> dict:
         """Extracts frames from an uploaded accident video at time intervals,
@@ -334,6 +376,8 @@ class AccidentDetector:
                     "timestamp_s": time_s,
                     "frame": frame,
                     "confidence": pred.get("accident_probability", 0.5),
+                    "raw_model_probability": pred.get("raw_model_probability"),
+                    "inference_source": pred.get("inference_source", "motion_fallback"),
                     "predicted_class": pred.get("predicted_class", "unknown")
                 })
                 frames_analyzed += 1
@@ -353,6 +397,8 @@ class AccidentDetector:
         # Sort to find top accident frames
         scored_samples.sort(key=lambda s: s["confidence"], reverse=True)
         peak_conf = scored_samples[0]["confidence"]
+        peak_raw = scored_samples[0].get("raw_model_probability")
+        inf_source = scored_samples[0].get("inference_source", "motion_fallback")
 
         if peak_conf >= 0.80:
             category = "Accident event detected"
@@ -361,10 +407,17 @@ class AccidentDetector:
         else:
             category = "No accident event detected"
 
+        logger.info(
+            "Video analysis complete: path=%s source=%s frames=%s raw_model_probability=%s decision_score=%s category=%s",
+            video_path.name, inf_source, len(scored_samples), peak_raw, round(peak_conf, 4), category,
+        )
+
         return {
             "status": "completed",
             "category": category,
             "confidence": round(peak_conf, 4),
+            "raw_model_probability": peak_raw,
+            "inference_source": inf_source,
             "frames_analyzed": len(scored_samples),
             "samples": scored_samples
         }
@@ -496,14 +549,18 @@ def generate_accident_evidence_frames(camera_id: int = 1, confidence: float = 0.
         cv2.putText(img, "CRITICAL COLLISION", (w - 170, 23),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
 
-        # 5. Bottom Telemetry Footer Ribbon
+        # 5. Watermark & Bottom Telemetry Footer Ribbon
+        cv2.rectangle(img, (0, 38), (w, 60), (0, 110, 220), -1)
+        cv2.putText(img, "SIMULATED - NOT CAMERA FOOTAGE", (165, 54),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+
         cv2.rectangle(img, (0, h - 30), (w, h), (8, 12, 22), -1)
         cv2.line(img, (0, h - 30), (w, h - 30), (40, 50, 70), 1)
 
         stage_text = stages[seq - 1] if seq - 1 < len(stages) else stages[-1]
         cv2.putText(img, f"FRAME {seq}/6: {stage_text}", (12, h - 11),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (240, 240, 245), 1, cv2.LINE_AA)
-        cv2.putText(img, f"CONF: {conf_pct}% | LATENCY: 28ms", (w - 195, h - 11),
+        cv2.putText(img, f"SIMULATED CONF: {conf_pct}%", (w - 195, h - 11),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 220, 255), 1, cv2.LINE_AA)
 
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
@@ -513,10 +570,21 @@ def generate_accident_evidence_frames(camera_id: int = 1, confidence: float = 0.
     return frames
 
 
+def create_unavailable_evidence_image(filename: str = "evidence.jpg") -> bytes:
+    """Return an honest JPEG placeholder when an evidence file is missing on disk."""
+    w, h = 640, 360
+    img = np.full((h, w, 3), (24, 28, 36), dtype=np.uint8)
+    cv2.rectangle(img, (16, 16), (w - 16, h - 16), (90, 100, 120), 2)
+    cv2.putText(img, "EVIDENCE UNAVAILABLE", (135, 165), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (235, 240, 245), 2, cv2.LINE_AA)
+    cv2.putText(img, "Requested frame is not present on disk.", (145, 205), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (160, 170, 185), 1, cv2.LINE_AA)
+    cv2.putText(img, f"Ref: {Path(filename).name[:48]}", (145, 238), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (130, 140, 155), 1, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return buf.tobytes() if ok else b""
+
+
 def create_fallback_evidence_image(filename: str = "evidence.jpg") -> bytes:
-    """Generate an on-demand realistic fallback surveillance frame if an evidence image is missing on disk."""
-    frames = generate_accident_evidence_frames(camera_id=1, confidence=0.94, location_name="Sector 01 — Optical Camera Feed", num_frames=1)
-    return frames[0] if frames else b""
+    """Return an honest unavailable placeholder without fabricating camera footage."""
+    return create_unavailable_evidence_image(filename)
 
 
 
@@ -538,7 +606,9 @@ def process_video_file(video_bytes: bytes, camera_id: int = 1, threshold: float 
         frame_idx = 0
         samples_evaluated = 0
         peak_prob = 0.0
+        peak_raw_prob: Optional[float] = None
         peak_time_s = 0.0
+        inference_source = "ResNet-18" if detector.model_loaded else "motion_fallback"
         detected_events = []
         evidence_frames_bytes = []
 
@@ -552,13 +622,18 @@ def process_video_file(video_bytes: bytes, camera_id: int = 1, threshold: float 
                 if ok:
                     res = detector.analyse(camera_id, buf.tobytes(), threshold=threshold)
                     p = res.get("accident_probability", 0.0)
-                    if p > peak_prob:
+                    raw_p = res.get("raw_model_probability")
+                    inference_source = res.get("inference_source", inference_source)
+                    if p >= peak_prob:
                         peak_prob = p
                         peak_time_s = time_s
+                        peak_raw_prob = raw_p
                     if p >= threshold:
                         detected_events.append({
                             "timestamp_s": time_s,
                             "probability": p,
+                            "raw_model_probability": raw_p,
+                            "inference_source": inference_source,
                             "predicted_class": res.get("predicted_class", "near_accident_event")
                         })
                         if len(evidence_frames_bytes) < 6:
@@ -568,10 +643,23 @@ def process_video_file(video_bytes: bytes, camera_id: int = 1, threshold: float 
 
         cap.release()
 
-        # If accident detected and fewer than 6 frames captured, fill with high-res telemetry frames
+        real_evidence_count = len(evidence_frames_bytes)
+        simulated_evidence_bytes = []
+        # If accident detected and fewer than 6 frames captured, fill remaining slots with watermarked simulated frames
         if peak_prob >= threshold and len(evidence_frames_bytes) < 6:
             extra = generate_accident_evidence_frames(camera_id=camera_id, confidence=peak_prob)
-            evidence_frames_bytes.extend(extra[:6 - len(evidence_frames_bytes)])
+            simulated_evidence_bytes = extra[:6 - len(evidence_frames_bytes)]
+
+        logger.info(
+            "process_video_file camera=%s source=%s samples=%s peak_raw_prob=%s peak_decision_score=%s real_frames=%s simulated_fill=%s",
+            camera_id,
+            inference_source,
+            samples_evaluated,
+            peak_raw_prob,
+            round(peak_prob, 4),
+            real_evidence_count,
+            len(simulated_evidence_bytes),
+        )
 
         return {
             "total_frames": total_frames,
@@ -580,15 +668,18 @@ def process_video_file(video_bytes: bytes, camera_id: int = 1, threshold: float 
             "samples_evaluated": samples_evaluated,
             "accident_detected": peak_prob >= threshold,
             "peak_probability": round(peak_prob, 4),
+            "raw_model_probability": peak_raw_prob,
+            "inference_source": inference_source,
             "peak_timestamp_s": peak_time_s,
             "detected_events": detected_events,
-            "evidence_count": len(evidence_frames_bytes),
+            "evidence_count": real_evidence_count + len(simulated_evidence_bytes),
             "_evidence_bytes": evidence_frames_bytes,
+            "_simulated_evidence_bytes": simulated_evidence_bytes,
         }
     finally:
         try:
             os.remove(tmp_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not remove temp video file %s: %s", tmp_path, exc)
 
 # ResQRoute AI - repository update (2026-12-31)

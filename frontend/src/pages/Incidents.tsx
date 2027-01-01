@@ -14,18 +14,40 @@ function parseJsonSafe<T>(val: any): T | null {
   }
 }
 
-const pct = (c: number | null) => (c == null ? 'n/a (test trigger)' : Math.round(c * 100) + '%')
+const pct = (c: number | null | undefined) => (c == null ? 'Unavailable' : Math.round(c * 100) + '%')
 
 function HospitalPanel({ inc }: { inc: Incident }) {
   const act = useAct()
   const { hospitals } = useApp()
   const [recs, setRecs] = useState<any>(null)
+  const [recErr, setRecErr] = useState('')
 
-  useEffect(() => {
+  const loadRecs = () => {
+    setRecErr('')
     api.get(`/api/incidents/${inc.id}/hospital-recommendations`)
       .then(setRecs)
-      .catch(() => setRecs(null))
+      .catch((e: any) => {
+        setRecs(null)
+        setRecErr(e?.message || 'Unable to load hospital recommendations.')
+      })
+  }
+
+  useEffect(() => {
+    loadRecs()
   }, [inc.id, inc.status, inc.selected_hospital_id, hospitals])
+
+  if (recErr) {
+    return (
+      <Card title="Hospital Recommendation & Clinical Bed Match">
+        <Alert kind="error">
+          <div className="flex items-center justify-between gap-2">
+            <span>{recErr}</span>
+            <Btn v="ghost" className="text-xs py-1 px-2" onClick={loadRecs}>Retry</Btn>
+          </div>
+        </Alert>
+      </Card>
+    )
+  }
 
   if (!recs || !Array.isArray(recs.candidates)) return null
   const noneEligible = !recs.candidates.some((c: any) => c.eligible)
@@ -225,7 +247,7 @@ export default function Incidents() {
                   <b>{sel.required_ambulances ?? 1} Ambulance(s)</b>
                 </div>
                 <div>
-                  <span className="text-[#666666]">Detection confidence: </span>
+                  <span className="text-[#666666]">Decision score: </span>
                   <b>{pct(sel.confidence)}</b>
                 </div>
                 <div>
@@ -285,6 +307,11 @@ export default function Incidents() {
                           }}
                           className="aspect-video object-cover w-full group-hover:scale-105 transition"
                         />
+                        {e.simulated && (
+                          <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-amber-100/95 text-amber-900 border border-amber-400 text-[9px] font-bold">
+                            SIMULATED
+                          </span>
+                        )}
                         <div className="p-1 text-[10px] text-[#666666] bg-[#FAFBFD] border-t border-[#E2E8F0] flex items-center justify-between">
                           <span>Frame {e.seq}</span>
                           <ZoomIn className="w-2.5 h-2.5 opacity-60 group-hover:opacity-100" />
@@ -388,10 +415,18 @@ export default function Incidents() {
                         </p>
                         {aiData.confidence !== null && aiData.confidence !== undefined && (
                           <div className="space-y-1">
-                            <div className="flex justify-between text-[11px] text-[#666666]">
-                              <span>Collision Probability Confidence</span>
+                            <div className="flex flex-wrap justify-between gap-2 text-[11px] text-[#666666]">
+                              <span>
+                                Decision score ({aiData.inference_source === 'ResNet-18' ? 'ResNet-18' : aiData.inference_source === 'motion_fallback' ? 'Motion Fallback' : 'Detector'})
+                              </span>
                               <span className="font-mono font-bold text-[#171717]">{(aiData.confidence * 100).toFixed(1)}%</span>
                             </div>
+                            {aiData.raw_model_probability !== null && aiData.raw_model_probability !== undefined && (
+                              <div className="flex justify-between text-[11px] text-[#666666]">
+                                <span>Raw model score</span>
+                                <span className="font-mono font-semibold text-[#173B68]">{(aiData.raw_model_probability * 100).toFixed(1)}%</span>
+                              </div>
+                            )}
                             <div className="w-full h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
                               <div
                                 className={`h-full rounded-full ${aiData.confidence >= 0.8 ? 'bg-[#DC3545]' : aiData.confidence >= 0.5 ? 'bg-[#D69E36]' : 'bg-[#198754]'

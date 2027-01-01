@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useApp } from '../lib/store'
-import { Card, Badge, Empty, SystemNote } from '../components/ui'
+import { Alert, Btn, Card, Badge, Empty, Spinner, SystemNote } from '../components/ui'
 import { api, activeAssignment, CLOSED, fmtTime } from '../lib/api'
 
 const STEPS = ['offered', 'en_route', 'on_scene', 'assessed', 'transporting', 'at_hospital', 'completed']
@@ -8,15 +8,29 @@ const STEPS = ['offered', 'en_route', 'on_scene', 'assessed', 'transporting', 'a
 export default function Tracking() {
   const { incidents, tracking, hospitals, selectedId, setSelectedId } = useApp()
   const [events, setEvents] = useState<any[]>([])
+  const [evLoading, setEvLoading] = useState(false)
+  const [evErr, setEvErr] = useState('')
   const open = incidents.filter(i => !CLOSED.includes(i.status) && i.assignments.length)
   const sel = open.find(i => i.id === selectedId) ?? open[0]
 
-  useEffect(() => {
-    if (sel) {
-      api.get(`/api/incidents/${sel.id}/tracking`)
-        .then(res => setEvents(Array.isArray(res) ? res : (Array.isArray(res?.events) ? res.events : [])))
-        .catch(() => setEvents([]))
+  const loadTracking = () => {
+    if (!sel) {
+      setEvents([])
+      return
     }
+    setEvLoading(true)
+    setEvErr('')
+    api.get(`/api/incidents/${sel.id}/tracking`)
+      .then(res => setEvents(Array.isArray(res) ? res : (Array.isArray(res?.events) ? res.events : [])))
+      .catch((e: any) => {
+        setEvents([])
+        setEvErr(e?.message || 'Unable to load tracking timeline.')
+      })
+      .finally(() => setEvLoading(false))
+  }
+
+  useEffect(() => {
+    loadTracking()
   }, [sel?.id, sel?.status])
 
   return (
@@ -107,6 +121,19 @@ export default function Tracking() {
               <h4 className="font-semibold text-xs sm:text-sm text-[#171717] mb-2 uppercase tracking-wider">
                 Audited Milestone Timeline
               </h4>
+              {evErr && (
+                <div className="mb-3">
+                  <Alert kind="error">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>{evErr}</span>
+                      <Btn v="ghost" className="text-xs py-1 px-2" onClick={loadTracking}>Retry</Btn>
+                    </div>
+                  </Alert>
+                </div>
+              )}
+              {evLoading && !events.length ? (
+                <Spinner label="Loading timeline…" />
+              ) : (
               <ul className="text-xs space-y-2 max-h-72 overflow-y-auto pr-1">
                 {(Array.isArray(events) ? events : [])
                   .filter(e => e.event !== 'position')
@@ -122,6 +149,7 @@ export default function Tracking() {
                     </li>
                   ))}
               </ul>
+              )}
             </Card>
           )}
         </div>

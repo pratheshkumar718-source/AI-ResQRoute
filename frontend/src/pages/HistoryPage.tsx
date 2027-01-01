@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Folder, Tag, AlertTriangle, CheckCircle2, ShieldCheck, FileText, ChevronRight, Download, Filter } from 'lucide-react'
 import { useApp } from '../lib/store'
-import { Card, Badge, Empty, Spinner, SystemNote, Btn } from '../components/ui'
+import { Alert, Card, Badge, Empty, Spinner, SystemNote, Btn } from '../components/ui'
 import { api, CLOSED, fmtDT } from '../lib/api'
 
 interface LogEntry {
@@ -24,11 +24,25 @@ interface LogEntry {
 export default function HistoryPage() {
   const { incidents, hospitals } = useApp()
   const [h, setH] = useState<any>(null)
+  const [histLoading, setHistLoading] = useState(true)
+  const [histErr, setHistErr] = useState('')
   const [selectedFolder, setSelectedFolder] = useState<string>('all')
   const [selectedLog, setSelectedLog] = useState<LogEntry | null>(null)
 
+  const loadHistory = () => {
+    setHistLoading(true)
+    setHistErr('')
+    api.get('/api/history')
+      .then(setH)
+      .catch((e: any) => {
+        setH(null)
+        setHistErr(e?.message || 'Unable to load history logs from backend.')
+      })
+      .finally(() => setHistLoading(false))
+  }
+
   useEffect(() => {
-    api.get('/api/history').then(setH).catch(() => setH({ audit: [], events: [], folders: [], records: [] }))
+    loadHistory()
   }, [incidents.length, incidents[0]?.status])
 
   // Derive completed incidents
@@ -151,6 +165,16 @@ export default function HistoryPage() {
           <span>Storage: <b>backend/data/logs/</b></span>
         </div>
       </div>
+
+      {histErr && (
+        <Alert kind="error">
+          <div className="flex items-center justify-between gap-2">
+            <span>{histErr}</span>
+            <Btn v="ghost" className="text-xs py-1 px-2.5" onClick={loadHistory}>Retry</Btn>
+          </div>
+        </Alert>
+      )}
+      {histLoading && !h && <Spinner label="Loading audit history…" />}
 
       {/* Log Folders Selector Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">

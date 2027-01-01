@@ -76,7 +76,7 @@ function parseJsonSafe<T>(val: any): T | null {
 }
 
 export default function CitizenDashboard() {
-  const { user, incidents, ambulances, hospitals, refresh, tracking, setSelectedId } = useApp()
+  const { user, incidents, ambulances, hospitals, refresh, tracking, setSelectedId, push } = useApp()
   const act = useAct()
 
   // Tabs
@@ -164,8 +164,8 @@ export default function CitizenDashboard() {
     try {
       const res = await api.get('/api/citizen/contacts')
       if (Array.isArray(res)) setContacts(res)
-    } catch {
-      // fallback
+    } catch (e: any) {
+      push('error', e?.message || 'Unable to load emergency contacts.')
     }
   }
 
@@ -174,10 +174,8 @@ export default function CitizenDashboard() {
     try {
       const res = await api.get('/api/citizen/my-reports')
       if (Array.isArray(res)) setMyReports(res)
-    } catch {
-      // fallback to store
-      const mine = incidents.filter(i => i.reported_by_user_id === user?.id || i.source === 'citizen_report')
-      setMyReports(mine)
+    } catch (e: any) {
+      push('error', e?.message || 'Unable to load your incident reports.')
     } finally {
       setLoadingReports(false)
     }
@@ -991,14 +989,26 @@ export default function CitizenDashboard() {
                     {/* AI Assessment Badges */}
                     {ai && (
                       <div className="p-3 bg-[#F0F9F4] rounded-xl border border-[#198754]/30 text-xs space-y-1">
-                        <div className="flex items-center justify-between font-bold text-[#166534]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#166534]">
                           <span className="flex items-center gap-1.5">
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            PyTorch ResNet-18 Model Verdict
+                            {ai.inference_source === 'ResNet-18'
+                              ? 'ResNet-18 Model Verdict'
+                              : ai.inference_source === 'motion_fallback'
+                                ? 'Optical Motion Fallback Verdict'
+                                : 'AI Video Analysis Verdict'}
                           </span>
                           <span>{ai.category}</span>
                         </div>
-                        <p className="text-[11px] text-[#166534]/90">{ai.summary || ai.notes}</p>
+                        {(ai.confidence != null || ai.raw_model_probability != null) && (
+                          <div className="flex flex-wrap gap-3 text-[11px] font-mono text-[#166534]">
+                            <span>Decision score: <b>{ai.confidence != null ? `${(ai.confidence * 100).toFixed(1)}%` : 'Unavailable'}</b></span>
+                            <span>Raw model score: <b>{ai.raw_model_probability != null ? `${(ai.raw_model_probability * 100).toFixed(1)}%` : 'N/A'}</b></span>
+                          </div>
+                        )}
+                        {(ai.summary || ai.notes) && (
+                          <p className="text-[11px] text-[#166534]/90">{ai.summary || ai.notes}</p>
+                        )}
                       </div>
                     )}
                   </div>

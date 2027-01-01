@@ -1,11 +1,13 @@
 """Business logic: events, audit, serialization, dispatch, hospital ranking, simulation."""
-import asyncio, json, os
+import asyncio, json, logging, os
 from datetime import datetime
 from fastapi import WebSocket
 from sqlalchemy.orm import Session
 from . import routing
 from .db import SessionLocal, LOGS_DIR, FALSE_ALARMS_DIR, VERIFIED_DIR, HANDOVER_DIR, AUDIT_DIR
 from .models import *
+
+logger = logging.getLogger("resqroute.core")
 
 ACTIVE = ["offered", "en_route", "on_scene", "transporting", "at_hospital"]
 AUTOSIM = os.getenv("RESQ_AUTOSIM", "1") == "1"
@@ -16,20 +18,48 @@ LOOP: asyncio.AbstractEventLoop | None = None
 # ---------- realtime ----------
 class Manager:
     def __init__(self):
-        self.conns: list[WebSocket] = []
+        self.conns: dict[WebSocket, dict] = {}
 
-    async def connect(self, ws: WebSocket):
-        await ws.accept(); self.conns.append(ws)
+    async def connect(self, ws: WebSocket, meta: dict | None = None):
+        await ws.accept()
+        self.conns[ws] = meta or {}
 
     def drop(self, ws):
-        if ws in self.conns:
-            self.conns.remove(ws)
+        self.conns.pop(ws, None)
+
+    def _allowed(self, meta: dict, ev: dict) -> bool:
+        role = meta.get("role")
+        if role in ("admin", "police"):
+            return True
+        if role == "driver":
+            amb_id = meta.get("ambulance_id")
+            if ev.get("ambulance_id") and amb_id and ev["ambulance_id"] != amb_id:
+                return False
+            if ev.get("type") == "police_alert":
+                return False
+            return True
+        if role == "hospital":
+            hosp_id = meta.get("hospital_id")
+            if ev.get("type") == "hospital_inbound_alert" and ev.get("hospital_id") and hosp_id and ev["hospital_id"] != hosp_id:
+                return False
+            if ev.get("type") == "police_alert":
+                return False
+            return True
+        if role == "citizen":
+            if ev.get("type") in ("hospital_updated", "reset"):
+                return True
+            uid = meta.get("user_id")
+            return bool(uid and ev.get("reported_by_user_id") == uid)
+        return False
 
     async def broadcast(self, ev: dict):
-        for ws in list(self.conns):
+        for ws, meta in list(self.conns.items()):
+            if meta and not self._allowed(meta, ev):
+                continue
             try:
                 await ws.send_json(ev)
-            except Exception:
+            except Exception as exc:
+                logger.debug("Dropping disconnected WebSocket client: %s", exc)
                 self.drop(ws)
 
 
@@ -132,7 +162,14 @@ def ser_inc(i: Incident):
         "ai_analysis": j(getattr(i, "ai_analysis", None)),
         "gemini_analysis": j(getattr(i, "gemini_analysis", None)),
         "evidence": [
-            {"id": e.id, "url": f"/evidence/{e.filename}", "filename": e.filename, "seq": e.seq, "captured_at": iso(e.captured_at)}
+            {
+                "id": e.id,
+                "url": f"/evidence/{e.filename}",
+                "filename": e.filename,
+                "seq": e.seq,
+                "simulated": bool(getattr(e, "simulated", False)),
+                "captured_at": iso(e.captured_at),
+            }
             for e in i.evidence
         ],
         "assignments": [ser_asg(a) for a in i.assignments]
@@ -157,7 +194,7 @@ async def schedule_timeout(aid: int, delay: float = 60.0):
                       "message": f"Dispatch timeout: {code} did not respond within 60s. Auto-forwarding to next nearest ambulance."})
                 dispatch(db, inc, "system")
     except Exception as e:
-        print("Timeout scheduler error:", e)
+        logger.exception("Timeout scheduler error: %s", e)
 
 
 def dispatch(db: Session, inc: Incident, actor="system"):
@@ -297,7 +334,7 @@ def write_structured_log(category: str, filename: str, data: dict):
         file_path = target_dir / filename
         file_path.write_text(json.dumps(data, indent=2))
     except Exception as e:
-        print(f"[Logging] Failed to write file log: {e}")
+        logger.warning("Failed to write structured log file %s: %s", filename, e)
 
 
 def finish_leg(db: Session, a: Assignment, leg: str):

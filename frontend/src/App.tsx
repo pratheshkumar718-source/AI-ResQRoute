@@ -2,13 +2,14 @@ import { useState, useEffect } from 'react'
 import {
   LayoutDashboard, Camera, ShieldAlert, Map, Ambulance as AmbIcon, Truck,
   Building2, Route, History, Settings as SettingsIcon, LogOut,
-  ChevronRight, Volume2, VolumeX, PhoneCall, Home as HomeIcon
+  ChevronRight, Volume2, VolumeX, PhoneCall, Home as HomeIcon, Menu, X, RefreshCw, AlertTriangle
 } from 'lucide-react'
 import { AppProvider, useApp } from './lib/store'
-import { Toasts, Alert, ErrorBoundary } from './components/ui'
+import { Toasts, Alert, ErrorBoundary, Btn } from './components/ui'
 import ResQRouteLogo from './components/ResQRouteLogo'
 import { sound } from './lib/audio'
 import Home from './pages/Home'
+import Login from './pages/Login'
 import Overview from './pages/Overview'
 import CameraPage from './pages/CameraPage'
 import Incidents from './pages/Incidents'
@@ -62,9 +63,19 @@ function getDefaultPageForUser(role?: string): string {
   return 'map'
 }
 
+function DemoModeBanner() {
+  return (
+    <div className="bg-amber-500 text-slate-950 px-4 py-1.5 text-xs font-extrabold tracking-wide flex items-center justify-center gap-2 shrink-0 z-30">
+      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+      <span>DEMO MODE — Simulated in-browser mockEngine active (VITE_DEMO_MODE=true). Requests are not saved to a live backend.</span>
+    </div>
+  )
+}
+
 function Shell() {
-  const { user, logout, connected, backendConnected, error, incidents, ambulances } = useApp()
+  const { user, logout, connected, error, retryLoad, loading, demoMode, authNotice, clearAuthNotice, incidents, ambulances } = useApp()
   const [view, setView] = useState<'home' | 'dashboard'>('home')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [muted, setMuted] = useState(sound.isMuted)
   const [callAlertSilenced, setCallAlertSilenced] = useState(false)
 
@@ -116,10 +127,30 @@ function Shell() {
     sound.stopIncomingCallRing()
   }
 
+  // If redirected due to 401/expired session, route directly to Login with message
+  if (!user && authNotice) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#F7F8FA]">
+        {demoMode && <DemoModeBanner />}
+        <div className="flex-1">
+          <Login
+            initialMode="login"
+            onSuccess={() => {
+              clearAuthNotice()
+              setView('dashboard')
+            }}
+          />
+        </div>
+        <Toasts />
+      </div>
+    )
+  }
+
   // If user is on home view, render Home page
   if (view === 'home' || !user) {
     return (
       <>
+        {demoMode && <DemoModeBanner />}
         <Home onEnterDashboard={handleEnterDashboard} />
         <Toasts />
       </>
@@ -136,12 +167,29 @@ function Shell() {
   ]
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#F7F8FA] text-[#171717] font-sans select-none">
+    <div className="flex flex-col h-screen overflow-hidden bg-[#F7F8FA] text-[#171717] font-sans select-none">
+      {demoMode && <DemoModeBanner />}
+      <div className="flex flex-1 min-h-0 overflow-hidden relative">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 bg-black/40 z-30 md:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
       {/* Enterprise Light Sidebar Navigation */}
-      <aside className="w-68 bg-white border-r border-[#E2E8F0] flex flex-col shrink-0">
+      <aside className={`w-68 bg-white border-r border-[#E2E8F0] flex flex-col shrink-0 fixed inset-y-0 left-0 z-40 transform transition-transform duration-200 md:static md:translate-x-0 ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}>
         {/* Brand Header */}
-        <div className="px-5 py-4 flex items-center gap-3 border-b border-[#E2E8F0] bg-white">
+        <div className="px-5 py-4 flex items-center justify-between gap-3 border-b border-[#E2E8F0] bg-white">
           <ResQRouteLogo size="sm" />
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="md:hidden p-1.5 rounded-lg text-[#666666] hover:bg-[#F7F8FA]"
+            aria-label="Close navigation"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
 
         {/* Public Homepage CTA */}
@@ -175,7 +223,7 @@ function Shell() {
                     return (
                       <button
                         key={n.id}
-                        onClick={() => setPage(n.id)}
+                        onClick={() => { setPage(n.id); setMobileMenuOpen(false) }}
                         className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer text-left ${active
                           ? 'bg-[#173B68] text-white shadow-sm font-semibold'
                           : 'text-[#171717] hover:bg-[#F7F8FA]'
@@ -227,11 +275,19 @@ function Shell() {
       </aside>
 
       {/* Main Content Area with Header */}
-      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
         {/* Top Operations Header Bar */}
-        <header className="h-14 px-6 bg-white border-b border-[#E2E8F0] flex items-center justify-between shrink-0 z-20">
+        <header className="h-14 px-4 sm:px-6 bg-white border-b border-[#E2E8F0] flex items-center justify-between shrink-0 z-20">
           {/* Breadcrumbs */}
-          <div className="flex items-center gap-2 text-xs sm:text-sm">
+          <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="md:hidden p-1.5 rounded-lg border border-[#E2E8F0] text-[#171717] hover:bg-[#F7F8FA]"
+              aria-label="Open navigation"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
             <span className="text-[#666666] hidden sm:inline">Operations Command</span>
             <ChevronRight className="w-3.5 h-3.5 text-[#94A3B8] hidden sm:inline" />
             <span className="text-[#171717] font-semibold flex items-center gap-1.5">
@@ -324,11 +380,17 @@ function Shell() {
         )}
 
         {/* Main View Scroll Area */}
-        <main className="flex-1 overflow-y-auto p-6 bg-[#F7F8FA] text-[#171717] min-h-0">
-          {error && !error.toLowerCase().includes('authentication') && !error.toLowerCase().includes('expired') && !error.toLowerCase().includes('session') && (
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 bg-[#F7F8FA] text-[#171717] min-h-0">
+          {error && (
             <div className="mb-4">
               <Alert kind="error">
-                Operational status: {error}. Telemetry running on resilient link.
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span>{error}</span>
+                  <Btn v="ghost" className="text-xs py-1 px-2.5 self-start sm:self-auto" busy={loading} onClick={() => retryLoad()}>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry
+                  </Btn>
+                </div>
               </Alert>
             </div>
           )}
@@ -359,7 +421,7 @@ function Shell() {
           </ErrorBoundary>
         </main>
       </div>
-
+      </div>
       <Toasts />
     </div>
   )

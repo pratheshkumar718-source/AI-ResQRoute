@@ -1,8 +1,10 @@
 """Database connection: Supabase PostgreSQL with SQLite fallback."""
-import os, pathlib
+import logging, os, pathlib
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
+
+logger = logging.getLogger("resqroute.db")
 
 BASE = pathlib.Path(__file__).resolve().parent.parent
 # Load environment variables from backend/.env or root .env
@@ -85,16 +87,15 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 def ensure_schema_compatibility():
-    """Ensure essential user and incident columns exist in both PostgreSQL and SQLite."""
-    from sqlalchemy import text
+    """Ensure essential user, incident, and evidence columns exist in both PostgreSQL and SQLite."""
     try:
         with engine.connect() as conn:
             for col, col_type in [("email", "VARCHAR"), ("phone", "VARCHAR"), ("details", "TEXT")]:
                 try:
                     conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {col_type};"))
                     conn.commit()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Schema compat notice (users.%s): %s", col, exc)
             for col, col_type in [
                 ("reported_by_user_id", "INTEGER"),
                 ("reporter_name", "VARCHAR"),
@@ -110,10 +111,15 @@ def ensure_schema_compatibility():
                 try:
                     conn.execute(text(f"ALTER TABLE incidents ADD COLUMN IF NOT EXISTS {col} {col_type};"))
                     conn.commit()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Schema compat notice (incidents.%s): %s", col, exc)
+            try:
+                conn.execute(text("ALTER TABLE evidence ADD COLUMN IF NOT EXISTS simulated BOOLEAN DEFAULT FALSE;"))
+                conn.commit()
+            except Exception as exc:
+                logger.debug("Schema compat notice (evidence.simulated): %s", exc)
     except Exception as e:
-        print(f"[Database] Schema compatibility check notice: {e}")
+        logger.warning("Schema compatibility check notice: %s", e)
 
 
 ensure_schema_compatibility()

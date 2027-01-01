@@ -2,20 +2,27 @@ import { handleMockRequest } from './mockEngine'
 
 export const TOKEN_KEY = 'resq_token'
 export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
+export const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true'
+
+export class AuthError extends Error {
+  status = 401
+  constructor(message = 'Session expired or invalid. Please sign in again.') {
+    super(message)
+    this.name = 'AuthError'
+  }
+}
+
+let unauthorizedHandler: ((msg: string) => void) | null = null
+export function setUnauthorizedHandler(fn: ((msg: string) => void) | null) {
+  unauthorizedHandler = fn
+}
 
 export const ACCIDENT_EVIDENCE_FALLBACK = `data:image/svg+xml;utf8,${encodeURIComponent(
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="100%" height="100%">
-    <rect width="640" height="360" fill="#0D1117"/>
-    <rect x="0" y="0" width="640" height="38" fill="#161B22"/>
-    <circle cx="24" cy="19" r="6" fill="#DC3545"/>
-    <text x="38" y="24" fill="#F0F6FC" font-family="monospace" font-size="13" font-weight="bold">AI SURVEILLANCE TELEMETRY</text>
-    <rect x="440" y="7" width="185" height="24" rx="4" fill="#DC3545"/>
-    <text x="452" y="23" fill="#FFFFFF" font-family="monospace" font-size="11" font-weight="bold">COLLISION BURST FRAME</text>
-    <rect x="160" y="90" width="320" height="170" rx="8" fill="#161B22" stroke="#DC3545" stroke-width="2" stroke-dasharray="8,6"/>
-    <text x="320" y="160" text-anchor="middle" fill="#E6EDF3" font-family="sans-serif" font-size="16" font-weight="bold">EVIDENCE FRAME CAPTURED</text>
-    <text x="320" y="190" text-anchor="middle" fill="#58A6FF" font-family="monospace" font-size="13">PyTorch ResNet-18 (94.0%)</text>
-    <rect x="0" y="322" width="640" height="38" fill="#161B22"/>
-    <text x="20" y="346" fill="#8B949E" font-family="monospace" font-size="11">CAM-01 [LIVE OPTICAL GRID] | 3s BURST INTERVAL TELEMETRY</text>
+    <rect width="640" height="360" fill="#181C24"/>
+    <rect x="16" y="16" width="608" height="328" rx="8" fill="#1F2430" stroke="#475569" stroke-width="2"/>
+    <text x="320" y="170" text-anchor="middle" fill="#F1F5F9" font-family="sans-serif" font-size="22" font-weight="bold">EVIDENCE UNAVAILABLE</text>
+    <text x="320" y="204" text-anchor="middle" fill="#94A3B8" font-family="monospace" font-size="13">Image file could not be loaded from storage</text>
   </svg>`
 )}`
 
@@ -50,49 +57,65 @@ function prefixEvidence(val: any): any {
 }
 
 async function req(method: string, url: string, body?: any, form?: FormData) {
-  try {
-    const targetUrl = url.startsWith('http') ? url : (API_BASE ? `${API_BASE}${url}` : url)
-    const headers: Record<string, string> = {}
-    const t = localStorage.getItem(TOKEN_KEY)
-    if (t) headers.Authorization = 'Bearer ' + t
-    if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (IS_DEMO_MODE) {
+    return await handleMockRequest(method, url, body, form)
+  }
 
-    const res = await fetch(targetUrl, {
+  const targetUrl = url.startsWith('http') ? url : (API_BASE ? `${API_BASE}${url}` : url)
+  const headers: Record<string, string> = {}
+  const t = localStorage.getItem(TOKEN_KEY)
+  if (t) headers.Authorization = 'Bearer ' + t
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+
+  let res: Response
+  try {
+    res = await fetch(targetUrl, {
       method,
       headers,
       body: form ?? (body !== undefined ? JSON.stringify(body) : undefined),
     })
-
-    const contentType = res.headers.get('content-type') || ''
-    if (contentType.includes('application/json')) {
-      if (res.status === 401 && !url.includes('/auth/login') && !url.includes('/auth/register')) {
-        // Endless session: do NOT delete token or kick user out.
-        // Seamlessly fall back to resilient mock/database engine so workflow continues uninterrupted.
-        console.warn(`[API] Endpoint ${url} returned 401. Falling back to resilient operational engine without session disruption.`)
-        return await handleMockRequest(method, url, body, form)
-      }
-      if (!res.ok) {
-        let msg = res.statusText
-        try {
-          const j = await res.json()
-          msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)
-        } catch { }
-        throw new Error(msg)
-      }
-      const data = await res.json()
-      return prefixEvidence(data)
-    }
   } catch (err: any) {
-    // If it's explicit login validation with invalid credentials, rethrow to show validation message
-    if ((url.includes('/auth/login') || url.includes('/auth/register')) && err.message && !err.message.includes('fetch') && !err.message.includes('NetworkError')) {
-      throw err
-    }
-    // For all operational requests, fall back gracefully to resilient mockEngine
-    console.warn(`[API] Remote request to ${url} bypassed: ${err?.message || 'Offline'}. Using resilient engine.`)
+    throw new Error(
+      `Cannot reach backend API (${err?.message || 'network error'}). Check that the server is running and retry.`
+    )
   }
 
-  // Seamless fallback to Supabase DB + prototype engine (for standalone/preview)
-  return await handleMockRequest(method, url, body, form)
+  const contentType = res.headers.get('content-type') || ''
+  let parsed: any = null
+  if (contentType.includes('application/json')) {
+    try {
+      parsed = await res.json()
+    } catch {
+      parsed = null
+    }
+  }
+
+  if (res.status === 401) {
+    const msg =
+      typeof parsed?.detail === 'string'
+        ? parsed.detail
+        : 'Your session expired or is invalid. Please sign in again.'
+    if (!url.includes('/auth/login') && !url.includes('/auth/register')) {
+      unauthorizedHandler?.(msg)
+    }
+    throw new AuthError(msg)
+  }
+
+  if (!res.ok) {
+    const msg =
+      typeof parsed?.detail === 'string'
+        ? parsed.detail
+        : parsed?.detail
+          ? JSON.stringify(parsed.detail)
+          : `${res.status} ${res.statusText || 'Request failed'}`
+    throw new Error(msg)
+  }
+
+  if (parsed === null) {
+    throw new Error(`Unexpected response from server for ${url}. Please verify the backend API URL.`)
+  }
+
+  return prefixEvidence(parsed)
 }
 
 export const api = {
@@ -138,6 +161,8 @@ export interface AiAnalysis {
   status: string
   category: string
   confidence: number | null
+  raw_model_probability?: number | null
+  inference_source?: string | null
   error?: string
   video_url?: string
   total_frames_sampled?: number
@@ -171,6 +196,14 @@ export interface EmergencyContact {
   created_at: string
 }
 
+export interface EvidenceItem {
+  id: number
+  url: string
+  seq: number
+  simulated?: boolean
+  captured_at: string
+}
+
 export interface Incident {
   id: number; camera_id: number | null; camera_name: string | null; lat: number; lng: number; location_name: string
   status: string; priority: string; source: string; confidence: number | null; notes: string; verified_by: string | null
@@ -182,7 +215,7 @@ export interface Incident {
   recommended_hospital_id: number | null; selected_hospital_id: number | null
   selected_hospital_name?: string | null; selected_hospital_beds?: number | null; selected_hospital_icu?: number | null; selected_hospital_phone?: string | null
   hospital_warning: string | null
-  created_at: string; completed_at: string | null; evidence: { id: number; url: string; seq: number; captured_at: string }[]
+  created_at: string; completed_at: string | null; evidence: EvidenceItem[]
   assignments: Assignment[]
   // Citizen reporting fields
   reported_by_user_id?: number | null

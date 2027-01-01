@@ -21,7 +21,7 @@ export default function CameraPage() {
   const [threshold, setThreshold] = useState<number>(0.85) // Calibrated 85% optimal detection threshold
   const [result, setResult] = useState<any>(null)
   const [modelInfo, setModelInfo] = useState<any>(null)
-  const [thumbs, setThumbs] = useState<{ url: string; inc: number; n: number }[]>([])
+  const [thumbs, setThumbs] = useState<{ url: string; inc: number; n: number; simulated?: boolean }[]>([])
   const [capture, setCapture] = useState<string>('')
   const [err, setErr] = useState('')
   const capturing = useRef(false)
@@ -29,19 +29,23 @@ export default function CameraPage() {
   const [videoFile, setVideoFile] = useState<File | null>(null)
   const [uploadingVideo, setUploadingVideo] = useState(false)
   const [videoAnalysis, setVideoAnalysis] = useState<any>(null)
-  const [isLooping, setIsLooping] = useState(true)
+  const [isLooping] = useState(true)
 
-  // Fetch model metadata and persistent threshold on mount
-  useEffect(() => {
+  const loadModelMeta = () => {
     api.get('/api/detection/model-status')
       .then(info => setModelInfo(info))
-      .catch(() => { })
+      .catch((e: any) => setErr(e?.message || 'Unable to load detection model status.'))
 
     api.get('/api/detection/threshold')
       .then(res => {
         if (res?.threshold) setThreshold(res.threshold)
       })
-      .catch(() => { })
+      .catch((e: any) => setErr(e?.message || 'Unable to load detection threshold.'))
+  }
+
+  // Fetch model metadata and persistent threshold on mount
+  useEffect(() => {
+    loadModelMeta()
   }, [])
 
   useEffect(() => {
@@ -57,7 +61,8 @@ export default function CameraPage() {
           latestWithEv.evidence.map((e: any) => ({
             url: resolveEvidenceUrl(e.url || (e.filename ? `/evidence/${e.filename}` : '')),
             inc: latestWithEv.id,
-            n: e.seq
+            n: e.seq,
+            simulated: Boolean(e.simulated)
           })).slice(0, SHOTS)
         )
       }
@@ -68,7 +73,10 @@ export default function CameraPage() {
     setThreshold(val)
     try {
       await api.post('/api/detection/threshold', { threshold: val })
-    } catch { }
+      setErr('')
+    } catch (e: any) {
+      setErr(e?.message || 'Failed to update threshold on server.')
+    }
   }
 
   const grab = (w: number): Promise<Blob | null> => new Promise(res => {
@@ -154,17 +162,21 @@ export default function CameraPage() {
       setVideoAnalysis(res.analysis)
 
       if (res.analysis?.accident_detected) {
-        push('error', `🚨 COLLISION DETECTED in video footage! Peak confidence: ${(res.analysis.peak_probability * 100).toFixed(1)}% (>= ${Math.round(threshold * 100)}% threshold). Nearest ambulance & hospital bed assigned!`)
+        const rawTxt = res.analysis.raw_model_probability != null
+          ? `, Raw model score: ${(res.analysis.raw_model_probability * 100).toFixed(1)}%`
+          : ''
+        push('error', `🚨 COLLISION DETECTED (${res.analysis.inference_source || 'Detector'})! Decision score: ${(res.analysis.peak_probability * 100).toFixed(1)}%${rawTxt}. Nearest ambulance & hospital bed assigned!`)
         if (res.incident?.evidence) {
           const list = res.incident.evidence.map((ev: any) => ({
             url: resolveEvidenceUrl(ev.url || (ev.filename ? `/evidence/${ev.filename}` : '')),
             inc: res.incident.id,
-            n: ev.seq
+            n: ev.seq,
+            simulated: Boolean(ev.simulated)
           }))
           setThumbs(list.slice(0, SHOTS))
         }
       } else {
-        push('success', `Video scan completed. No collision events crossed the ${Math.round(threshold * 100)}% detection threshold. Peak confidence: ${((res.analysis?.peak_probability ?? 0) * 100).toFixed(1)}%.`)
+        push('success', `Video scan completed (${res.analysis?.inference_source || 'Detector'}). Decision score: ${((res.analysis?.peak_probability ?? 0) * 100).toFixed(1)}% (below ${Math.round(threshold * 100)}% threshold).`)
       }
       refresh()
     } catch (e: any) {
@@ -175,14 +187,19 @@ export default function CameraPage() {
     }
   }
 
-  const runIncident = async (src: string, confidence: number | null) => {
+  const runIncident = async (_src: string, confidence: number | null) => {
     if (capturing.current) return
     capturing.current = true
     setIsCapturingBurst(true)
 
-    const conf = confidence ?? 0.94
+    const isSimulatedTrigger = confidence === null
+    const conf = confidence ?? Math.max(threshold, 0.94)
     const confPct = `${Math.round(conf * 100)}%`
-    setCapture(`🚨 ACCIDENT DETECTED (${confPct} >= ${Math.round(threshold * 100)}% LEVEL) by PyTorch Model! Allocating nearest ambulance & hospital seat…`)
+    setCapture(
+      isSimulatedTrigger
+        ? `Simulated test trigger (${confPct} >= ${Math.round(threshold * 100)}% threshold). Allocating nearest ambulance & hospital…`
+        : `🚨 ACCIDENT DETECTED (Decision score: ${confPct} >= ${Math.round(threshold * 100)}%)! Allocating nearest ambulance & hospital…`
+    )
 
     const isLive = source !== 'none'
 
@@ -194,7 +211,7 @@ export default function CameraPage() {
         with_synthetic_frames: true
       })
 
-      const list: { url: string; inc: number; n: number }[] = []
+      const list: { url: string; inc: number; n: number; simulated?: boolean }[] = []
 
       // Instantly populate evidence burst gallery from incident creation response
       if (inc?.evidence && inc.evidence.length > 0) {
@@ -202,7 +219,8 @@ export default function CameraPage() {
           list.push({
             url: resolveEvidenceUrl(ev.url || (ev.filename ? `/evidence/${ev.filename}` : '')),
             inc: inc.id,
-            n: ev.seq || list.length + 1
+            n: ev.seq || list.length + 1,
+            simulated: Boolean(ev.simulated)
           })
         })
         setThumbs([...list.slice(0, SHOTS)])
@@ -220,12 +238,14 @@ export default function CameraPage() {
               const r = await api.upload(`/api/incidents/${inc.id}/evidence`, fd)
               const newUrl = resolveEvidenceUrl(r.url || (r.filename ? `/evidence/${r.filename}` : ''))
               if (i - 1 < list.length) {
-                list[i - 1].url = newUrl
+                list[i - 1] = { url: newUrl, inc: inc.id, n: i, simulated: Boolean(r.simulated) }
               } else {
-                list.push({ url: newUrl, inc: inc.id, n: i })
+                list.push({ url: newUrl, inc: inc.id, n: i, simulated: Boolean(r.simulated) })
               }
               setThumbs([...list.slice(0, SHOTS)])
-            } catch { }
+            } catch (uploadErr: any) {
+              setErr(uploadErr?.message || `Failed to upload live evidence frame ${i}.`)
+            }
           }
           await new Promise(r => setTimeout(r, 600))
         }
@@ -318,7 +338,17 @@ export default function CameraPage() {
         </div>
       </div>
 
-      {err && <Alert kind="error">{err}</Alert>}
+      {err && (
+        <Alert kind="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{err}</span>
+            <Btn v="ghost" className="text-xs py-1 px-2.5" onClick={() => { setErr(''); loadModelMeta() }}>
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </Btn>
+          </div>
+        </Alert>
+      )}
 
       {/* Main Grid: Video Stream + AI Telemetry Analysis */}
       <div className="grid lg:grid-cols-3 gap-6">
@@ -589,6 +619,23 @@ export default function CameraPage() {
                   </label>
                 </div>
               )}
+              {videoAnalysis && (
+                <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                    <span className={videoAnalysis.accident_detected ? 'text-[#DC3545]' : 'text-[#198754]'}>
+                      {videoAnalysis.accident_detected ? 'Collision Detected' : 'No Collision Triggered'}
+                    </span>
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white border border-[#E2E8F0] text-[#173B68]">
+                      Engine: {videoAnalysis.inference_source === 'ResNet-18' ? 'ResNet-18' : 'Optical Motion Fallback'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-4 text-[11px] font-mono text-[#475569]">
+                    <span>Decision score: <b className="text-[#171717]">{((videoAnalysis.peak_probability ?? 0) * 100).toFixed(1)}%</b></span>
+                    <span>Raw model score: <b className="text-[#171717]">{videoAnalysis.raw_model_probability != null ? `${(videoAnalysis.raw_model_probability * 100).toFixed(1)}%` : 'N/A (motion fallback)'}</b></span>
+                    <span>Frames: <b>{videoAnalysis.samples_evaluated ?? 0}</b></span>
+                  </div>
+                </div>
+              )}
             </div>
           </Card>
         </div>
@@ -608,9 +655,21 @@ export default function CameraPage() {
                 </span>
               </li>
               <li className="py-2.5 flex items-center justify-between">
+                <span className="text-[#666666]">Inference Produced By</span>
+                <span className={`font-mono font-semibold text-[11px] px-2 py-0.5 rounded border ${
+                  (result?.inference_source ?? (modelInfo?.model_active ? 'ResNet-18' : 'motion_fallback')) === 'ResNet-18'
+                    ? 'bg-[#F0F9F4] text-[#166534] border-[#198754]/30'
+                    : 'bg-amber-50 text-amber-800 border-amber-300'
+                }`}>
+                  {(result?.inference_source ?? (modelInfo?.model_active ? 'ResNet-18' : 'motion_fallback')) === 'ResNet-18'
+                    ? 'ResNet-18 Neural Model'
+                    : 'Optical Motion Fallback'}
+                </span>
+              </li>
+              <li className="py-2.5 flex items-center justify-between">
                 <span className="text-[#666666]">Model Weights File</span>
-                <span className="font-mono text-[#173B68] text-[11px] truncate max-w-[190px]" title={modelInfo?.model_file ?? 'resqroute_accident_model - Copy.pt'}>
-                  {modelInfo?.model_file ?? 'resqroute_accident_model - Copy.pt'}
+                <span className="font-mono text-[#173B68] text-[11px] truncate max-w-[190px]" title={modelInfo?.model_file ?? 'Unavailable'}>
+                  {modelInfo?.model_active ? modelInfo.model_file : 'Not loaded (fallback)'}
                 </span>
               </li>
               <li className="py-2.5 flex items-center justify-between">
@@ -622,9 +681,19 @@ export default function CameraPage() {
                 <span className="font-mono text-[#173B68] font-bold">{Math.round(threshold * 100)}%</span>
               </li>
               <li className="py-2.5 flex items-center justify-between">
-                <span className="text-[#666666]">Accident Probability</span>
+                <span className="text-[#666666]">Decision score</span>
                 <span className={`font-mono font-bold text-sm ${isAccident ? 'text-[#DC3545]' : 'text-[#171717]'}`}>
                   {result ? `${(accidentProb * 100).toFixed(1)}%` : '—'}
+                </span>
+              </li>
+              <li className="py-2.5 flex items-center justify-between">
+                <span className="text-[#666666]">Raw model score</span>
+                <span className="font-mono text-[#173B68] font-semibold">
+                  {result
+                    ? (result.raw_model_probability != null
+                        ? `${(result.raw_model_probability * 100).toFixed(1)}%`
+                        : 'N/A (motion fallback)')
+                    : '—'}
                 </span>
               </li>
               <li className="py-2.5 flex items-center justify-between">
@@ -719,8 +788,13 @@ export default function CameraPage() {
                   }}
                   className="aspect-video object-cover w-full group-hover:scale-105 transition"
                 />
-                <figcaption className="p-1.5 text-[11px] font-mono text-[#173B68] bg-[#FAFBFD] border-t border-[#E2E8F0] flex justify-between">
+                <figcaption className="p-1.5 text-[11px] font-mono text-[#173B68] bg-[#FAFBFD] border-t border-[#E2E8F0] flex items-center justify-between gap-1">
                   <span>Inc #{t.inc}</span>
+                  {t.simulated && (
+                    <span className="px-1 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold">
+                      SIMULATED
+                    </span>
+                  )}
                   <span className="text-[#666666]">Frame {t.n}/{SHOTS}</span>
                 </figcaption>
               </figure>
